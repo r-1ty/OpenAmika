@@ -1,0 +1,27 @@
+# BAAI/bge-m3 embedder environment (GPU host only).
+#   uv sync --project deploy/services/embedder --frozen
+# Weights are fetched separately with:
+#   uv run --project deploy/services/embedder --frozen python brain/embed_server.py --download
+[project]
+name = "openamika-embedder"
+version = "0.0.0"
+description = "OpenAmika BAAI/bge-m3 embedding service"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "torch==2.10.0",
+    "sentence-transformers>=3.0,<6",
+    "transformers>=4.40,<6",
+    "huggingface_hub>=0.23,<2",
+    "numpy>=1.26",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

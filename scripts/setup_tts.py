@@ -9,6 +9,7 @@ the OpenAmika voice server (a MekaHime build of GPT-SoVITS) that speaks with tha
     python scripts/setup_tts.py --accept-voice-license   # unattended: accept her license up front
     python scripts/setup_tts.py --verify             # check everything file by file; download and install nothing
     python scripts/setup_tts.py --assets-only        # only her voice, her Live2D model and the paper doll, no voice server
+    python scripts/setup_tts.py --managed-python <python>   # uv-managed packages: skip venv/pip, fetch vendor+assets
     python scripts/setup_tts.py --from-dir <folder>  # her files from a local copy of the repository (offline)
     python scripts/setup_tts.py --self-test          # also start the server once and synthesize a line
 
@@ -587,6 +588,18 @@ def ensure_venv(engine: Path, explicit_python: Optional[str]) -> Path:
         raise SetupError(f"{venv} was created without pip" + venv_hint(v))
     run([str(vpy), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-U", "pip", "wheel"])
     row("OK ", "venv", f"{vpy} (Python {'.'.join(map(str, v))}, {'created again' if clear else 'created'})")
+    return vpy
+
+
+def ensure_managed_python(explicit_python: str) -> Path:
+    """Validate a uv/project-managed interpreter for --managed-python without creating or installing anything."""
+    vpy = Path(explicit_python).expanduser().resolve()
+    v = py_version([str(vpy)])
+    if not vpy.is_file() or v is None:
+        raise SetupError(f"--managed-python {vpy} is not a Python interpreter")
+    if not ok_version(v):
+        raise SetupError(f"{vpy} uses Python {'.'.join(map(str, v))}; the voice engine needs {PY_RANGE}")
+    row("OK ", "venv", f"{vpy} (Python {'.'.join(map(str, v))}, packages managed by uv)")
     return vpy
 
 
@@ -1944,6 +1957,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--cpu", action="store_true", help="same as --device cpu")
     ap.add_argument("--python", default=None, help="Python 3.11 (or 3.12) interpreter for the venv (default: the first "
                                                      "3.11 found: this one, py -3.11, python3.11; then 3.12)")
+    ap.add_argument("--managed-python", default=None, metavar="PYTHON",
+                    help="use this existing interpreter (e.g. a uv project environment) and skip creating a venv or "
+                         "installing packages; still fetch GPT-SoVITS, models and voice assets")
     ap.add_argument("--accept-voice-license", action="store_true",
                     help="accept the license of Amika's voice, her Live2D model and the paper doll (personal use, 18+) "
                          "without being asked")
@@ -2055,12 +2071,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             check_launcher(engine)
         else:
             device = pick_device(args)
-            log(f"torch build: {TORCH_CUDA_NAME if device == 'cuda' else 'CPU + Apple MPS' if device == 'mac' else 'CPU'}")
-            # the venv chain: each step needs the one before it
-            vpy = steps.run("venv", ensure_venv, engine, args.python)
-            cons = steps.run("torch", ensure_torch, vpy, device, args.reinstall, needs=("venv",))
-            steps.run("packages", ensure_requirements, vpy, engine, cons, args.reinstall,
-                      needs=("engine files", "venv", "torch"))
+            managed = bool(args.managed_python)
+            if managed:
+                vpy = steps.run("venv", ensure_managed_python, args.managed_python)
+            else:
+                log(f"torch build: {TORCH_CUDA_NAME if device == 'cuda' else 'CPU + Apple MPS' if device == 'mac' else 'CPU'}")
+                # the venv chain: each step needs the one before it
+                vpy = steps.run("venv", ensure_venv, engine, args.python)
+                cons = steps.run("torch", ensure_torch, vpy, device, args.reinstall, needs=("venv",))
+                steps.run("packages", ensure_requirements, vpy, engine, cons, args.reinstall,
+                          needs=("engine files", "venv", "torch"))
             # downloads that only need the standard library: they run even when the venv chain failed
             gsv = steps.run("GPT-SoVITS", ensure_checkout, engine)
             steps.run("pretrained models", ensure_pretrained, gsv, ver, needs=("GPT-SoVITS",))
@@ -2070,11 +2090,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 row("-- ", "ffmpeg", "skipped (--skip-ffmpeg; WAV output works without it)")
             else:
                 optional_ffmpeg(engine, ver, args.keep_downloads)
-            probe = steps.run("imports", verify_imports, vpy, needs=("venv", "torch", "packages"))
-            steps.run("Japanese dictionary", ensure_ja_dict, vpy, gsv, needs=("venv", "packages", "GPT-SoVITS"))
+            imports_needs = ("venv",) if managed else ("venv", "torch", "packages")
+            probe = steps.run("imports", verify_imports, vpy, needs=imports_needs)
+            ja_needs = ("venv", "GPT-SoVITS") if managed else ("venv", "packages", "GPT-SoVITS")
+            steps.run("Japanese dictionary", ensure_ja_dict, vpy, gsv, needs=ja_needs)
             if vpy is not None:
                 steps.run("install record", write_install_json, engine, vpy, device, probe or {}, args)
-            check_launcher(engine)
+            if not managed:
+                check_launcher(engine)
             if args.self_test:
                 if any(m.strip() == "!!" for m, _, _ in ROWS):
                     row("-- ", "self-test", "skipped: fix the !! lines first")

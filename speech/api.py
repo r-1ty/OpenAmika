@@ -352,7 +352,7 @@ async def health():
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "stt": {"mode": "remote" if STT_URL else "local", "url": STT_URL or None,
                 "model_loaded": _stt_engine is not None},
-        "vision_configured": bool(VLM_URL),
+        "vision_configured": bool(VLM_URL or globals().get("VLM_DIRECT", False)),
     }
 
 
@@ -567,6 +567,14 @@ async def _stt_available() -> bool:
 
 async def _vision_available():
     """True/False for a configured VLM; None when no VLM is configured."""
+    if globals().get("VLM_DIRECT"):
+        ensure = globals().get("_ensure_vision_poller")
+        if ensure:
+            ensure()
+        direct = globals().get("_vision_direct")
+        if direct is None:
+            return True                       # configured, no request attempted yet
+        return bool(direct.status().get("ok"))
     if not VLM_URL:
         return None
     data = await _service_json(VLM_URL, "/api/health", 1.5)
@@ -2355,7 +2363,22 @@ async def stage_background_upload(request: Request, file: UploadFile = File(...)
 # window names itself in the address (?by=...), GET /api/vision says whose pictures she sees (camera_by, screen_by),
 # so either window can show that the other one's is on, and POST /api/vision/stop switches it off wherever it is on.
 
-VLM_URL = os.getenv("AMIKA_VLM_URL", "").rstrip("/")   # empty = vision disabled
+VLM_URL = os.getenv("AMIKA_VLM_URL", "").rstrip("/")   # bundled vision service (single-host/legacy); empty = off
+# Bring-your-own serving stack (split deployment): the gateway calls an OpenAI-compatible multimodal endpoint
+# directly and keeps the frame gate/descriptions locally. Mutually exclusive with VLM_URL.
+VLM_ENDPOINT = os.getenv("AMIKA_VLM_ENDPOINT", "").strip().rstrip("/")
+VLM_MODEL = os.getenv("AMIKA_VLM_MODEL", "").strip()
+VLM_API_KEY = os.getenv("AMIKA_VLM_API_KEY", "").strip()
+VLM_DIRECT = bool(VLM_ENDPOINT)
+if VLM_DIRECT and VLM_URL:
+    raise RuntimeError("Set either AMIKA_VLM_URL (bundled vision service) or AMIKA_VLM_ENDPOINT (OpenAI-compatible "
+                       "VLM endpoint), not both")
+if VLM_DIRECT and not VLM_MODEL:
+    raise RuntimeError("AMIKA_VLM_MODEL is required when AMIKA_VLM_ENDPOINT is set")
+VLM_TIMEOUT_S = float(os.getenv("AMIKA_VLM_TIMEOUT_S", "30"))
+VLM_MAX_TOKENS = int(os.getenv("AMIKA_VLM_MAX_TOKENS", "60"))
+VLM_MAX_DPS = float(os.getenv("AMIKA_VLM_MAX_DPS", "1.0"))
+VLM_CHANGE_THRESHOLD = float(os.getenv("AMIKA_VLM_CHANGE_THRESHOLD", "5.0"))
 
 
 def _local_service_url(url: str) -> bool:
@@ -2485,6 +2508,8 @@ _vision_lang: str = "CHINESE"
 _vlm_subscribers: list = []            # [(WebSocket, asyncio.Queue, the sources whose frames it takes)]
 _vision_poll_task = None
 _vlm_push_task = None
+_vision_direct = None                  # DirectVision when AMIKA_VLM_ENDPOINT is configured
+_vision_direct_poll_task = None
 
 _VLM_PROMPT_TEMPLATES = {
     "ENGLISH": ('You are on a video call with someone. Describe what you see in two '
@@ -2564,7 +2589,7 @@ def _vision_desktop_changed():
     """Her desktop window has just opened or closed: her eyes hear it with a new prompt, not with the next sentence."""
     global _vision_desktop
     _vision_desktop = (0.0, False)
-    if VLM_URL:
+    if VLM_URL or globals().get("VLM_DIRECT", False):
         _vision_broadcast_prompt()
 
 
@@ -2624,7 +2649,7 @@ def _vision_frame_name(source: str, first: bool = False):
 def vision_suffix_for(text: str) -> str:
     """Suffix appended to a committed user turn while she can actually see: what the camera shows, then what a
     shared screen shows, each only while it is on and fresh."""
-    if not VLM_URL or not text:
+    if not (VLM_URL or globals().get("VLM_DIRECT", False)) or not text:
         return ""
     lang = _vision_lang if _vision_lang in _VISION_SUFFIX_TEMPLATES else "CHINESE"
     suffix = ""
@@ -2676,13 +2701,16 @@ def _vision_broadcast_prompt():
     msg = _vision_prompt_message()
     for _ws, q, _sources in list(_vlm_subscribers):
         _vision_queue_put(q, msg)
+    direct = globals().get("_vision_direct")
+    if direct is not None:
+        direct.on_text(msg)
 
 
 def vision_note_her_speech(sentence: str):
     """Her latest spoken sentence becomes the VLM prompt context (TravelProp behavior)."""
     global _vision_her_line
     sentence = (sentence or "").strip()
-    if not VLM_URL or not sentence or sentence == _vision_her_line:
+    if not (VLM_URL or globals().get("VLM_DIRECT", False)) or not sentence or sentence == _vision_her_line:
         return
     _vision_her_line = sentence
     _vision_broadcast_prompt()
@@ -2693,7 +2721,7 @@ def vision_note_user_lang(lang: str):
     global _vision_lang
     if lang == "MIXED":
         lang = "CHINESE"
-    if not VLM_URL or lang not in _VLM_PROMPT_TEMPLATES or lang == _vision_lang:
+    if not (VLM_URL or globals().get("VLM_DIRECT", False)) or lang not in _VLM_PROMPT_TEMPLATES or lang == _vision_lang:
         return
     _vision_lang = lang
     _vision_broadcast_prompt()
@@ -2726,8 +2754,46 @@ async def _vision_poll_loop():
             await asyncio.sleep(2.0)
 
 
+async def _vision_direct_poll_loop():
+    """Move the gateway-owned pipeline's newest descriptions into the same per-source eyes the bundled service uses."""
+    while True:
+        direct = globals().get("_vision_direct")
+        if direct is not None:
+            try:
+                data = direct.latest()
+                _vision_eyes["camera"].take(str(data.get("description") or "").strip())
+                _vision_eyes["screen"].take(str(data.get("screen") or "").strip())
+            except Exception:
+                pass
+        await asyncio.sleep(0.2)
+
+
+def _ensure_direct_vision():
+    """Start the in-gateway vision pipeline once when AMIKA_VLM_ENDPOINT is configured."""
+    global _vision_direct, _vision_direct_poll_task
+    if not globals().get("VLM_DIRECT"):
+        return None
+    if _vision_direct is None:
+        from vlm_direct import DirectVision
+        _vision_direct = DirectVision(
+            VLM_ENDPOINT, VLM_MODEL, VLM_API_KEY,
+            timeout_s=globals().get("VLM_TIMEOUT_S", 30.0),
+            max_tokens=globals().get("VLM_MAX_TOKENS", 60),
+            max_dps=globals().get("VLM_MAX_DPS", 1.0),
+            change_threshold=globals().get("VLM_CHANGE_THRESHOLD", 5.0),
+        )
+        _vision_direct.start(_vision_prompt_message())
+        logger.info(f"[vision] using OpenAI-compatible endpoint {_vision_direct.backend.url} (model {VLM_MODEL})")
+    if _vision_direct_poll_task is None or _vision_direct_poll_task.done():
+        _vision_direct_poll_task = asyncio.get_event_loop().create_task(_vision_direct_poll_loop())
+    return _vision_direct
+
+
 def _ensure_vision_poller():
     global _vision_poll_task
+    if globals().get("VLM_DIRECT"):
+        _ensure_direct_vision()
+        return
     if VLM_URL and (_vision_poll_task is None or _vision_poll_task.done()):
         _vision_poll_task = asyncio.get_event_loop().create_task(_vision_poll_loop())
     if globals().get("VLM_FEED_PUSH"):
@@ -2806,13 +2872,18 @@ async def ws_camera(ws: WebSocket):
             frame = msg.get("bytes")
             if frame and _vision_shows(source, ws):
                 # the first picture of a time of seeing says so (also after a gap, and until a subscriber hears it)
-                name = _vision_frame_name(source, eye.starting())
-                item = frame if name is None else (name, frame)
                 relayed = False
-                for _sub_ws, q, sources in list(_vlm_subscribers):
-                    if source in sources:
-                        _vision_queue_put(q, item)
-                        relayed = True
+                direct = globals().get("_vision_direct")
+                if direct is not None:
+                    direct.submit_frame(frame, source, eye.starting())
+                    relayed = True
+                else:
+                    name = _vision_frame_name(source, eye.starting())
+                    item = frame if name is None else (name, frame)
+                    for _sub_ws, q, sources in list(_vlm_subscribers):
+                        if source in sources:
+                            _vision_queue_put(q, item)
+                            relayed = True
                 if relayed:
                     eye.frame()
     except WebSocketDisconnect:
@@ -2900,7 +2971,10 @@ async def vision_status(brief: bool = False):
     few seconds what the other one shows)."""
     _ensure_vision_poller()
     service = None
-    if VLM_URL and not brief:
+    direct = globals().get("_vision_direct")
+    if direct is not None:
+        service = direct.status()
+    elif VLM_URL and not brief:
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
                 token = globals().get("SERVICE_TOKEN", "")
@@ -2913,10 +2987,12 @@ async def vision_status(brief: bool = False):
             service = None
     camera, screen = _vision_eyes["camera"], _vision_eyes["screen"]
     age = (time.time() - camera.desc_ts) if camera.desc_ts else None
+    enabled = bool(VLM_URL or globals().get("VLM_DIRECT", False))
     return {
         "ok": True,
-        "enabled": bool(VLM_URL),
-        "url": VLM_URL or None,
+        "enabled": enabled,
+        "url": VLM_URL or globals().get("VLM_ENDPOINT") or None,
+        "mode": "openai-compatible" if direct is not None else ("service" if VLM_URL else None),
         "service": service,
         "description": camera.fresh(),
         "last_description": camera.desc,
@@ -5365,7 +5441,8 @@ async def ws_dialog(ws: WebSocket):
                             "frame_samples": DialogSession.FRAME_SAMPLES,
                             "format": "pcm_s16le_mono", "brain": session.hane._connected,
                             "tts": session.tts._connected, "stt": stt_ok,
-                            "vision": bool(vision_ok) if vision_ok is not None else bool(globals().get("VLM_URL", ""))})
+                            "vision": bool(vision_ok) if vision_ok is not None else bool(
+                                globals().get("VLM_URL", "") or globals().get("VLM_DIRECT", False))})
         # TELEMETRY_SPEC §1.2: re-send the stored round timelines to a reconnected browser
         resend = getattr(session, "_tl_resend_all", None)
         if resend is not None:

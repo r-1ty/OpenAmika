@@ -134,6 +134,14 @@ use different GPUs/devices/models.
   are bracketed (`http://[2001:db8::20]:8033`); the gateway/brain/messengers/cloudflared stay on IPv4 loopback
   `127.0.0.1` on the always-on host. Remote auth canonicalizes IPv4-mapped/IPv6 client addresses (forwarded headers
   included) and buckets non-loopback IPv6 rate limits by `/64`; Host/Origin guards understand IPv6 spellings.
+- Deployment packaging (updated after the initial plan): split hosts use independent uv projects under
+  `deploy/services/{gateway,brain,stt,embedder,tts}` with committed lockfiles; the always-on host installs only gateway
+  + brain (optional `messengers` extra), no FunASR/CUDA/embedder/VLM runtime, and the existing one-click setup stays
+  for single-host use. Model/vendor assets are fetched separately per service. The VLM is bring-your-own: remove the
+  OpenAmika vision unit from the GPU deployment, set `AMIKA_VLM_ENDPOINT` (base ending `/v1`), `AMIKA_VLM_MODEL` and
+  optional `AMIKA_VLM_API_KEY` on the always-on host; the gateway owns frame gating/prompts (`speech/vlm_direct.py`)
+  and calls the standard multimodal `POST /chat/completions` directly. `vision/vlm_service.py` + `AMIKA_VLM_URL`
+  remain for single-host use.
 
 ### 3.3 STT as a remote service (new boundary)
 

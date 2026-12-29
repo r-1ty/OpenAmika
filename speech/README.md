@@ -70,7 +70,9 @@ carries the `Origin` of a page under another name; without a proxy in front of h
 | `YUMEHA_MODEL` | `speech/models` | SenseVoiceSmall folder |
 | `HANE_URL` | `http://127.0.0.1:8029` | the brain |
 | `AMIKA_TTS_URL` / `AMIKA_TTS_CHARACTER` | `http://127.0.0.1:8031` / `MekaHime_Amika` | the voice server and voice id |
-| `AMIKA_VLM_URL` | empty (vision off) | the optional vision service (bracket IPv6 literals, e.g. `http://[fd00::20]:8033`) |
+| `AMIKA_VLM_URL` | empty (vision off) | the bundled vision service (single-host mode; bracket IPv6 literals, e.g. `http://[fd00::20]:8033`) |
+| `AMIKA_VLM_ENDPOINT` / `AMIKA_VLM_MODEL` | empty | bring-your-own OpenAI-compatible multimodal VLM base URL (ending `/v1`) and served model; the gateway owns the frame gate/prompts and calls it directly. Mutually exclusive with `AMIKA_VLM_URL` |
+| `AMIKA_VLM_API_KEY` | empty | optional Bearer key sent to the external VLM endpoint (never logged) |
 | `AMIKA_STT_URL` | empty (local SenseVoice) | remote STT API (`speech/stt_api.py`) |
 | `AMIKA_SERVICE_TOKEN` | empty | shared token sent as `X-Amika-Service-Token` to/from GPU services |
 | `AMIKA_AUTH_PASSWORD_HASH` / `AMIKA_SESSION_SECRET` | empty (remote refused) | gateway login; see `python speech/remote_auth.py hash-password` |
@@ -94,6 +96,9 @@ carries the `Origin` of a page under another name; without a proxy in front of h
   spoken lines) opens for a caller on this PC itself: a loopback caller, no forwarding header, a local `Host`, or a
   GPU service carrying `AMIKA_SERVICE_TOKEN`. A vision service on another host cannot reach the loopback-only
   gateway; it runs `--feed-mode listen` and the gateway pushes the same messages to its token-guarded `/ws/feed`.
+  In the split deployment with `AMIKA_VLM_ENDPOINT` set, the gateway instead runs the same frame gate/state locally
+  and sends selected frames straight to the external OpenAI-compatible `/chat/completions` server (see
+  `speech/vlm_direct.py` and `deploy/README.md`); no feed socket or `/ws/feed` is used in that mode.
   Her eyes belong to the gateway, not to a tab or a session: what a tab shows her goes on while she is in her desktop
   window. One client per source: a newer one takes over and the one before is closed with code 4001; its last frames
   no longer count. `&by=<name>` (1 to 32 letters, digits, `_` or `-`) names the window that shows her something;

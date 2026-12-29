@@ -86,9 +86,12 @@
       }
       const s = v.service;
       const fresh = [];
+      const byo = s && s.backend === "openai-compatible";
       fresh.push(s
-        ? add(s.model_loaded ? "ok" : "warn", "VLM service",
-              `${s.model || "?"} · ${s.model_loaded ? "model loaded" : "loading…"} · feed ${s.feed_connected ? "connected" : "waiting"} · ${s.frames_seen || 0} frames`)
+        ? add(s.model_loaded ? "ok" : "warn", byo ? "VLM endpoint" : "VLM service",
+              byo
+                ? `${s.model || "?"} · ${s.ok ? "reachable" : "last request failed"} · ${s.requests || 0} requests · ${s.frames_seen || 0} frames` + (s.last_error ? ` · ${s.last_error}` : "")
+                : `${s.model || "?"} · ${s.model_loaded ? "model loaded" : "loading…"} · feed ${s.feed_connected ? "connected" : "waiting"} · ${s.frames_seen || 0} frames`)
         : add("err", "VLM service", `unreachable at ${v.url} — check logs/vision.log`));
       // her two sources: the camera, and a screen shared from the Use page
       const feeds = [v.camera_clients ? `${v.camera_clients} camera client(s) streaming` : "",

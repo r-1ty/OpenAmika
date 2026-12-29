@@ -32,21 +32,8 @@ services:
       retries: 3
       start_period: 240s
 
-  # Local image-captioning VLM; listens on its token-guarded /ws/feed and the always-on gateway pushes frames to
-  # it over LAN (listen mode keeps the gateway loopback-only).
-  vision:
-    command: ["${VISION_PYTHON}", "-u", "vision/vlm_service.py", "--host", "${GPU_BIND_ADDR}", "--port", "8033",
-              "--model", "${VISION_MODEL:-qwen3-vl-2b}", "--device", "${VISION_DEVICE:-cuda}", "--max-dps", "1.0",
-              "--feed-mode", "listen"]
-    working_dir: ../..
-    env_file: .env
-    restart: always
-    healthcheck:
-      test: ["${VISION_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://${GPU_HEALTH_HOST:-localhost}:8033/api/health', timeout=3)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 900s
+  # The VLM is not an OpenAmika service: run your own OpenAI-compatible multimodal server on this GPU host and point
+  # the always-on AMIKA_VLM_ENDPOINT at it (e.g. http://this-host:8033/v1). OpenAmika installs/models nothing for it.
 
   # BAAI/bge-m3 embedder used by the brain (AMIKA_EMBEDDING_URL -> this host:8032).
   embedder:

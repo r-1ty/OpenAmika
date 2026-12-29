@@ -1,0 +1,36 @@
+# Always-on speech gateway environment (split deployment).
+#   uv sync --project deploy/services/gateway --frozen
+# CPU PyTorch only: the gateway runs Silero VAD locally; speech recognition is AMIKA_STT_URL on a GPU host and the
+# VLM is an external OpenAI-compatible endpoint (AMIKA_VLM_ENDPOINT). No FunASR, SenseVoice, CUDA or VLM runtime.
+[project]
+name = "openamika-gateway"
+version = "0.0.0"
+description = "OpenAmika always-on speech gateway, UI and auth"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "numpy",
+    "soundfile",
+    "silero-vad>=6.0,<7",
+    "fastapi>=0.111.1",
+    "uvicorn[standard]",
+    "websockets",
+    "python-multipart",
+    "python-socketio[asyncio_client]>=5.11",
+    "aiohttp>=3.9",
+    "opencv-python-headless",
+    "Pillow",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }

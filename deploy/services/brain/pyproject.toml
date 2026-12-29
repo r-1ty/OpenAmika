@@ -1,0 +1,30 @@
+# Always-on brain environment (split deployment). No embedder, speech or model runtimes.
+#   uv sync --project deploy/services/brain --frozen
+# Add Discord support only when the messengers service is used:
+#   uv sync --project deploy/services/brain --frozen --extra messengers
+[project]
+name = "openamika-brain"
+version = "0.0.0"
+description = "OpenAmika brain, memory orchestration and optional messengers"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "flask==3.0.0",
+    "flask-socketio==5.3.6",
+    "simple-websocket==1.0.0",
+    "python-socketio[client]==5.11.0",
+    "requests==2.31.0",
+    "python-dotenv==1.0.0",
+    "google-genai",
+    "numpy>=1.26",
+    "tzdata",
+    "mcp>=1.2,<2",
+]
+
+[project.optional-dependencies]
+messengers = [
+    "discord.py>=2.3,<3",
+    "aiohttp>=3.9",
+]
+
+[tool.uv]
+package = false

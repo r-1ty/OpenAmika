@@ -6,34 +6,35 @@ name: amika-always-on
 
 services:
   brain:
-    command: ["${PYTHON:?set PYTHON in .env}", "-u", "brain/webui.py"]
+    command: ["${BRAIN_PYTHON:?set BRAIN_PYTHON in .env}", "-u", "brain/webui.py"]
     working_dir: ../..
     env_file: .env
     restart: always
     healthcheck:
-      test: ["${PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8029/api/evo/health', timeout=3)"]
+      test: ["${BRAIN_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8029/api/evo/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
 
   gateway:
-    command: ["${PYTHON}", "-u", "speech/api.py"]
+    command: ["${GATEWAY_PYTHON:?set GATEWAY_PYTHON in .env}", "-u", "speech/api.py"]
     working_dir: ../..
     env_file: .env
     restart: always
     depends_on:
       brain: {condition: service_healthy}
     healthcheck:
-      test: ["${PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8028/health', timeout=3)"]
+      test: ["${GATEWAY_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8028/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
 
-  # Discord / Telegram bots (optional; remove this service if unused).
+  # Discord / Telegram bots (optional; remove this service if unused, and sync the brain project with
+  # --extra messengers only when you keep it).
   messengers:
-    command: ["${PYTHON}", "-u", "messengers/service.py"]
+    command: ["${BRAIN_PYTHON}", "-u", "messengers/service.py"]
     working_dir: ../..
     env_file: .env
     restart: on-failure
