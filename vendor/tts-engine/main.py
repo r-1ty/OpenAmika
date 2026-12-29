@@ -42,10 +42,13 @@ Socket.IO is served over WebSocket only: a client connects with ``transports=["w
 Listening on this computer only (the default ``--host 127.0.0.1``, or another loopback address), it answers
 only requests that name it ``localhost``, ``127.0.0.1``, ``[::1]`` or that address, Socket.IO included: a web
 page that makes its own name lead to 127.0.0.1 (DNS rebinding) gets 400. ``--host 0.0.0.0``, ``::`` or this
-PC's address on a network opens it to other machines on purpose: they name it as they like, so ``/``, ``/ping``,
-``/api/characters`` and ``/api/health`` answer any request that reaches the port without an Origin header, and a
-request that carries one gets 403 unless ``--cors``; a browser adds one to every WebSocket handshake and POST, so
+PC's address on a network opens it to other machines on purpose: they name it as they like, so a request that
+carries an Origin header gets 403 unless ``--cors``; a browser adds one to every WebSocket handshake and POST, so
 no web page gets onto its Socket.IO. A host name given as ``--host`` keeps the name check.
+
+Auth: when ``AMIKA_SERVICE_TOKEN`` is set, every route and Socket.IO handshake except ``GET /ping`` and
+``GET /api/health`` needs ``X-Amika-Service-Token``. When it is unset, only loopback clients are served; the
+health routes stay open for probes.
 
     python main.py --port 8031 --host 127.0.0.1 [--device auto|cuda|cuda:1|cpu|mps] [--no-half]
 """
@@ -88,6 +91,7 @@ _ROOT_DIR = ENGINE_DIR.parent.parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 from net_bind import bind_tcp_sockets, canonical_ip, format_url, parse_bind_hosts  # noqa: E402
+import service_token  # noqa: E402
 
 SERVER_NAME = "OpenAmika voice server (a MekaHime build of GPT-SoVITS)"
 SERVER_VERSION = "1.0.0"  # derived from the OpenSakura voice server 1.0.0
@@ -1468,6 +1472,7 @@ class Server:
         self.job_lock = asyncio.Lock()   # one request at a time, so a request's sentences stay together
         self.pending = 0
         self.started = time.time()
+        self.token = service_token.env_token()
         self.sio = None
         self._tasks: set[asyncio.Task] = set()
         self.clients: set[str] = set()   # connected Socket.IO sids; work for a client that left is dropped
@@ -1683,7 +1688,10 @@ class Server:
                 return web.Response(status=403, text="Requests from web pages are refused (--cors allows them).\n")
             return await handler(request)
 
-        app = web.Application(middlewares=[no_web_pages])
+        app = web.Application(middlewares=[
+            no_web_pages,
+            service_token.aiohttp_middleware(token=self.token, public={"/ping", "/api/health"}),
+        ])
         self.sio.attach(app)
         app.router.add_get("/ping", ping)
         app.router.add_get("/api/characters", characters)

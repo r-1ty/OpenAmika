@@ -173,7 +173,7 @@ def test_a_voice_server_elsewhere_is_not_checked_for_files(fresh):
 
 def test_check_on_a_fresh_copy_prints_one_line_per_check_and_a_result(tmp_path):
     """The real command, on a copy of the checkout with settings.json and nothing installed."""
-    for rel in ("launch.py", "brain/iot_disclaimer.py", "brain/embed_server.py", "config/build_f.json",
+    for rel in ("launch.py", "service_token.py", "brain/iot_disclaimer.py", "brain/embed_server.py", "config/build_f.json",
                 "config/llm_roles.json", "config/word_replace.json"):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tmp_path / rel)

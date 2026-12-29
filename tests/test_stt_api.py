@@ -2,6 +2,7 @@
 import copy
 import sys
 from pathlib import Path
+from typing import Tuple
 
 import numpy as np
 import pytest
@@ -9,7 +10,10 @@ from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "speech"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import asr_engine  # noqa: E402
+import service_token  # noqa: E402
 import stt_api  # noqa: E402
 
 TOKEN = "test-service-token"
@@ -53,8 +57,8 @@ def test_asr_requires_the_service_token_when_configured():
     app = stt_api.create_app(engine=engine, token=TOKEN)
     with TestClient(app) as client:
         assert client.post("/asr", content=pcm()).status_code == 403
-        assert client.post("/asr", content=pcm(), headers={stt_api.TOKEN_HEADER: "wrong"}).status_code == 403
-        ok = client.post("/asr", content=pcm(), headers={stt_api.TOKEN_HEADER: TOKEN})
+        assert client.post("/asr", content=pcm(), headers={service_token.TOKEN_HEADER: "wrong"}).status_code == 403
+        ok = client.post("/asr", content=pcm(), headers={service_token.TOKEN_HEADER: TOKEN})
     assert ok.status_code == 200
     body = ok.json()
     assert body["text"] == "hello world"
@@ -77,7 +81,7 @@ def test_without_a_token_only_loopback_clients_are_served():
 def test_bad_requests_are_rejected_before_inference():
     engine = FakeEngine()
     app = stt_api.create_app(engine=engine, token=TOKEN)
-    headers = {stt_api.TOKEN_HEADER: TOKEN}
+    headers = {service_token.TOKEN_HEADER: TOKEN}
     with TestClient(app) as client:
         assert client.post("/asr", content=b"", headers=headers).status_code == 400
         assert client.post("/asr", content=b"\x00\x01\x02", headers=headers).status_code == 400
@@ -94,7 +98,7 @@ def test_an_unloaded_engine_answers_503_not_500():
 
     app = stt_api.create_app(engine=Broken(), token=TOKEN)
     with TestClient(app) as client:
-        r = client.post("/asr", content=pcm(), headers={stt_api.TOKEN_HEADER: TOKEN})
+        r = client.post("/asr", content=pcm(), headers={service_token.TOKEN_HEADER: TOKEN})
     assert r.status_code == 500 and "cuda gone" in r.json()["detail"]
 
 
@@ -133,7 +137,7 @@ def test_gateway_asr_remote_calls_the_service_over_http():
 
         def namespace(token):
             space = {"aiohttp": aiohttp, "logger": logging.getLogger("test"), "STT_URL": f"http://127.0.0.1:{port}",
-                     "SERVICE_TOKEN": token, "TOKEN_HEADER": stt_api.TOKEN_HEADER,
+                     "SERVICE_TOKEN": token, "service_token": service_token, "np": np, "Tuple": Tuple,
                      "float32_to_pcm16": asr_engine.float32_to_pcm16}
             exec(compile(ast.Module(nodes, type_ignores=[]), "<gateway>", "exec"), space)
             return space
@@ -150,9 +154,9 @@ def test_gateway_asr_remote_calls_the_service_over_http():
 
 
 def test_ipv6_loopback_and_mapped_loopback_count_as_local_without_a_token():
-    assert stt_api._is_loopback("::1") and stt_api._is_loopback("0:0:0:0:0:0:0:1")
-    assert stt_api._is_loopback("::ffff:127.0.0.1") and stt_api._is_loopback("::1%lo")
-    assert not stt_api._is_loopback("2001:db8::1")
+    assert service_token.is_loopback_peer("::1") and service_token.is_loopback_peer("0:0:0:0:0:0:0:1")
+    assert service_token.is_loopback_peer("::ffff:127.0.0.1") and service_token.is_loopback_peer("::1%lo")
+    assert not service_token.is_loopback_peer("2001:db8::1")
     app = stt_api.create_app(engine=FakeEngine(), token="")
     for peer in ("::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"):
         with TestClient(app, client=(peer, 50000)) as client:

@@ -74,7 +74,7 @@ carries the `Origin` of a page under another name; without a proxy in front of h
 | `AMIKA_VLM_ENDPOINT` / `AMIKA_VLM_MODEL` | empty | bring-your-own OpenAI-compatible multimodal VLM base URL (ending `/v1`) and served model; the gateway owns the frame gate/prompts and calls it directly. Mutually exclusive with `AMIKA_VLM_URL` |
 | `AMIKA_VLM_API_KEY` | empty | optional Bearer key sent to the external VLM endpoint (never logged) |
 | `AMIKA_STT_URL` | empty (local SenseVoice) | remote STT API (`speech/stt_api.py`) |
-| `AMIKA_SERVICE_TOKEN` | empty | shared token sent as `X-Amika-Service-Token` to/from GPU services |
+| `AMIKA_SERVICE_TOKEN` | empty | shared token sent as `X-Amika-Service-Token` to/from STT, embedder and TTS |
 | `AMIKA_AUTH_PASSWORD_HASH` / `AMIKA_SESSION_SECRET` | empty (remote refused) | gateway login; see `python speech/remote_auth.py hash-password` |
 | `AMIKA_MESSENGERS_URL` | `http://127.0.0.1:8030` | the Discord/Telegram service (the launcher sets it from `messengers_port`) |
 | `OPENAMIKA_ALLOWED_HOSTS` | empty | more names to answer under, comma-separated: host names (`*.example.org`: every name under it) through a reverse proxy of your own on another port than `chat_port`, over http or https, or IP addresses at any port (above); not set by the launcher: set it in the window before `Start_OpenAmika.bat` |

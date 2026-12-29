@@ -15,9 +15,9 @@ and the legacy requirements files are left for it. Each split-deployment service
 `deploy/services/` with a committed `uv.lock`; a host installs only the projects it runs, and no project installs
 another service's full stack or model weights. These templates use [systemd-compose](https://github.com/xflash96/systemd-compose):
 host programs as systemd user units (`sc up`, `sc down`, `sc logs -f`). Both hosts are assumed to be Linux on one
-trusted LAN; LAN traffic is plain HTTP/WebSocket with a shared service token where OpenAmika's own services are
-concerned (TTS, the vendor engine, has no auth and is restricted by firewall). Run `loginctl enable-linger` once per
-host so units start at boot.
+trusted LAN; LAN traffic is plain HTTP/WebSocket with a shared service token (`AMIKA_SERVICE_TOKEN`, sent as
+`X-Amika-Service-Token`) required by OpenAmika's own GPU services: STT, embedder and TTS. Run `loginctl enable-linger`
+once per host so units start at boot.
 
 Ports (new block): gateway 8028, brain 8029, messengers 8030, TTS 8031, embedder 8032, VLM endpoint 8033
 (conventional; the external server may use any port), STT 8034.
@@ -59,8 +59,8 @@ services it does not run.
      this host, while IPv6 public clients reach Cloudflare and are rate-limited by their /64 prefix.
    - `AMIKA_VLM_ENDPOINT` (base URL ending in `/v1`), `AMIKA_VLM_MODEL` (served model name) and optional
      `AMIKA_VLM_API_KEY` for your external VLM server. Do not set `AMIKA_VLM_URL` at the same time.
-   - `AMIKA_SERVICE_TOKEN`: one long random value shared with the GPU host(s) for STT and the embedder (TTS relies on
-     the firewall). It is not sent to the external VLM, which uses its own key/firewall.
+   - `AMIKA_SERVICE_TOKEN`: one long random value shared with the GPU host(s) for STT, the embedder and TTS. It is not
+     sent to the external VLM, which uses its own key/firewall.
    - `OPENAMIKA_ALLOWED_HOSTS`: the single public hostname, e.g. `amika.example.com`.
    - `AMIKA_AUTH_PASSWORD_HASH` and `AMIKA_SESSION_SECRET`:
      ```
@@ -108,9 +108,8 @@ services it does not run.
    your VLM server under your own process manager.
 4. `sc up` in `deploy/gpu`.
 5. Firewall on the GPU host (both IPv4 and IPv6 rules):
-   - 8034 (STT), 8032 (embedder): allow only the always-on host's IPv4/IPv6 address(es) (they also require the
-     service token).
-   - 8031 (TTS): allow only the always-on host (vendor engine has no token support).
+   - 8031 (TTS), 8034 (STT), 8032 (embedder): allow only the always-on host's IPv4/IPv6 address(es) (they also
+     require the service token).
    - The external VLM port (8033 by convention): allow the always-on host, and protect it with its own API key or
      network rules; do not expose it publicly.
 6. A custom wake word ("hey amika") is a browser asset, not a GPU service: train an openWakeWord classifier and put

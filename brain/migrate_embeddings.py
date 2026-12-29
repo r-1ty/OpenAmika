@@ -34,16 +34,18 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+_ROOT = HERE.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(HERE))
+import service_token  # noqa: E402
 import f_memory  # noqa: E402
 from f_method import CandidateF  # noqa: E402
 
 
 def http_embed(url: str, texts, task_type: str, timeout: float = 120.0):
     body = json.dumps({"texts": list(texts), "task_type": task_type}, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("AMIKA_SERVICE_TOKEN"):
-        headers["X-Amika-Service-Token"] = os.getenv("AMIKA_SERVICE_TOKEN")
+    headers = {"Content-Type": "application/json", **service_token.request_headers()}
     req = urllib.request.Request(url.rstrip("/") + "/embed", data=body, method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as response:
         data = json.load(response)

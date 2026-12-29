@@ -1726,8 +1726,11 @@ def verify_imports(vpy: Path) -> dict:
 
 SELF_TEST = r"""
 import asyncio, os, socket, subprocess, sys, time, urllib.request, uuid
+sys.path.insert(0, sys.argv[3])
+import service_token
 import socketio
 engine, py = sys.argv[1], sys.argv[2]
+headers = service_token.request_headers()
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
 log = open(os.path.join(engine, "cache", "self-test.log"), "wb")
@@ -1736,7 +1739,8 @@ t0 = time.time()
 try:
     while time.time() - t0 < 600:
         try:
-            if urllib.request.urlopen(f"http://127.0.0.1:{port}/ping", timeout=3).status == 200: break
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/ping", headers=headers)
+            if urllib.request.urlopen(req, timeout=3).status == 200: break
         except Exception: pass
         if proc.poll() is not None: sys.exit(f"server exited ({proc.returncode}); see cache/self-test.log")
         time.sleep(1)
@@ -1751,7 +1755,7 @@ try:
             if d.get("is_final"): done.set()
         @sio.on("error")
         async def _e(d): out["error"] = d.get("error"); done.set()
-        await sio.connect(f"http://127.0.0.1:{port}", transports=["websocket"])
+        await sio.connect(f"http://127.0.0.1:{port}", transports=["websocket"], headers=headers)
         t = time.time()
         await sio.emit("tts_request_gateway", {"task_id": str(uuid.uuid4()), "turn_id": "self-test-0",
             "text": "【happy2】.おかえりなさい。今日もおつかれさま。", "character_id": "MekaHime_Amika",
@@ -1772,8 +1776,8 @@ finally:
 
 def self_test(engine: Path, vpy: Path) -> None:
     (engine / "cache").mkdir(exist_ok=True)
-    p = subprocess.run([str(vpy), "-I", "-c", SELF_TEST, str(engine), str(vpy)], capture_output=True, text=True,
-                       errors="replace")
+    p = subprocess.run([str(vpy), "-I", "-c", SELF_TEST, str(engine), str(vpy), str(ROOT)], capture_output=True,
+                       text=True, errors="replace")
     msg = (p.stdout.strip() or p.stderr.strip()[-600:]).splitlines()[-1] if (p.stdout or p.stderr) else "no output"
     row("OK " if p.returncode == 0 else "!! ", "self-test", msg)
 

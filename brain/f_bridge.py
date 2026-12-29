@@ -10,9 +10,15 @@ import os
 from pathlib import Path
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import service_token
 
 from f_memory import MemoryBusyError, MemoryRuntime
 import f_origin
@@ -567,8 +573,7 @@ def install(g):
         if embedding_provider=='local':
             for offset in range(0,len(texts),32):
                 batch=texts[offset:offset+32]
-                embed_headers={'Content-Type':'application/json'}
-                if os.getenv('AMIKA_SERVICE_TOKEN'):embed_headers['X-Amika-Service-Token']=os.getenv('AMIKA_SERVICE_TOKEN')
+                embed_headers={'Content-Type':'application/json', **service_token.request_headers()}
                 data=json_call('local',embedding_model,embedding_url+'/embed',embed_headers,
                                {'texts':batch,'task_type':task_type},phase)
                 output.extend(_unit_vectors(data.get('embeddings',[]),batch))

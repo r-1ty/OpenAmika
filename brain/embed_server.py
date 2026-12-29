@@ -25,9 +25,9 @@ it to a web page's form post or cross-site fetch) gets 403, and a POST /embed wh
 application/json gets 415. Listening on this computer only (the default --host 127.0.0.1, or another loopback
 address), it also answers only requests that name it localhost, 127.0.0.1, [::1] or that address, any port; any other
 Host gets 400, so a page whose own name was pointed at 127.0.0.1 (DNS rebinding) is turned away. --host 0.0.0.0 or this
-PC's address on a network opens it to other machines on purpose (a brain on another PC): they name it as they like,
-and GET /health and POST /embed answer any request that carries no Origin header, from any machine that reaches the
-port. A host name given as --host keeps the name check.
+PC's address on a network opens it to other machines on purpose (a brain on another PC): they name it as they like.
+POST /embed then needs X-Amika-Service-Token matching AMIKA_SERVICE_TOKEN (or a loopback client when no token is set);
+GET /health stays public. A host name given as --host keeps the name check.
 
 The default model, BAAI/bge-m3, is pinned: scripts/default_models.manifest.json names its commit and the size and
 SHA-256 of every file sentence-transformers reads. This server loads exactly that snapshot of the Hugging Face cache,
@@ -43,7 +43,6 @@ spellings the Hub takes for the same repository are the pinned model.
 from __future__ import annotations
 
 import argparse
-import hmac
 import ipaddress
 import json
 import math
@@ -63,6 +62,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from net_bind import bind_tcp_sockets, canonical_ip, format_url, parse_bind_hosts  # noqa: E402
+import service_token  # noqa: E402
 
 # The pinned files' hashes already made, remembered by size and modification time in the file the setup keeps for
 # this environment (envs/embed), so a start after the setup does not hash 2.3 GB again.
@@ -228,10 +228,6 @@ class LocalEncoder:
 _BY_BIND = object()
 
 
-TOKEN_HEADER = "X-Amika-Service-Token"
-TOKEN_ENV = "AMIKA_SERVICE_TOKEN"
-
-
 class _PreboundHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer over a socket already bound/listening by net_bind (IPv4, IPv6 or dual-stack)."""
 
@@ -283,12 +279,12 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND, token=None) -> Th
     """HTTP server bound to `encoder` (anything with .encode(texts, task_type), .token_count(texts),
     .model_id, .tag, .dims, .device, .loaded_s). Tests inject a fake encoder. names: the Host names it answers,
     own_names(host) unless given (None: any name), so a test can bind 127.0.0.1 and answer as an open server.
-    token: required on POST /embed (X-Amika-Service-Token); None reads AMIKA_SERVICE_TOKEN. Empty = no check
-    (loopback/single-host use); a LAN deployment sets the shared token."""
+    token: required on POST /embed (X-Amika-Service-Token); None reads AMIKA_SERVICE_TOKEN. Empty = loopback clients
+    only (single-host use); a LAN deployment sets the shared token."""
     started = time.time()
     counter = {"requests": 0, "errors": 0}
     names = own_names(host) if names is _BY_BIND else names
-    token = (os.getenv(TOKEN_ENV, "") if token is None else token) or ""
+    token = service_token.env_token() if token is None else (token or "")
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "amika-embed/1"
@@ -324,12 +320,6 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND, token=None) -> Th
                                          "(the request carries an Origin header)")
             return False
 
-        def _token_ok(self) -> bool:
-            if not token:
-                return True
-            got = self.headers.get(TOKEN_HEADER, "")
-            return hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
-
         def do_GET(self):
             if self._foreign():
                 return
@@ -344,9 +334,8 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND, token=None) -> Th
                 return
             if self.path.split("?")[0] != "/embed":
                 return self._send(404, {"ok": False, "error": "unknown path"})
-            if not self._token_ok():
+            if service_token.refuse_http(self, token):
                 counter["errors"] += 1
-                self._refuse(403, "A valid service token is required.")
                 return
             # a web page's form post or no-cors fetch can send only text/plain, form or multipart bodies
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":

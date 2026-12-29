@@ -15,6 +15,12 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+import sys
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import service_token
 
 warnings.filterwarnings("ignore", message=".*ffmpeg.*")
 
@@ -46,7 +52,6 @@ import pet_window
 
 from silero_vad import load_silero_vad
 
-import sys
 logger = logging.getLogger("yumeha")
 
 # ----------------------------- word replacer ------------------------------ #
@@ -177,8 +182,7 @@ MODEL_DIR = os.getenv(
 )
 
 STT_URL = os.getenv("AMIKA_STT_URL", "").strip().rstrip("/")
-SERVICE_TOKEN = os.getenv("AMIKA_SERVICE_TOKEN", "").strip()
-TOKEN_HEADER = "X-Amika-Service-Token"
+SERVICE_TOKEN = service_token.env_token()
 
 _stt_engine = None
 if STT_URL:
@@ -500,10 +504,7 @@ def _is_trivial_utterance(text: str) -> bool:
 
 
 def _service_headers() -> dict:
-    headers = {}
-    if SERVICE_TOKEN:
-        headers[TOKEN_HEADER] = SERVICE_TOKEN
-    return headers
+    return service_token.request_headers(SERVICE_TOKEN)
 
 
 def _asr_sync(audio_np: np.ndarray) -> Tuple[str, str]:
@@ -547,10 +548,7 @@ async def _service_json(url: str, path: str, timeout_s: float = 2.0):
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_s, connect=min(1.5, timeout_s))
         async with aiohttp.ClientSession(timeout=timeout) as client:
-            token = globals().get("SERVICE_TOKEN", "")
-            request = (client.get(url.rstrip("/") + path, headers={globals().get("TOKEN_HEADER", "X-Amika-Service-Token"): token})
-                       if token else client.get(url.rstrip("/") + path))
-            async with request as resp:
+            async with client.get(url.rstrip("/") + path, headers=_service_headers()) as resp:
                 if resp.status != 200:
                     return None
                 return await resp.json(content_type=None)
@@ -1511,7 +1509,8 @@ async def tts_probe():
     info = {"url": TTS_URL, "character": TTS_CHARACTER_ID}
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
-            async with client.get(TTS_URL.rstrip("/") + "/ping", allow_redirects=False) as response:
+            async with client.get(TTS_URL.rstrip("/") + "/ping", headers=_service_headers(),
+                                  allow_redirects=False) as response:
                 return {**info, "ok": response.status == 200, "status": response.status}
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         return {**info, "ok": False, "error": str(error)[:200]}
@@ -1543,7 +1542,7 @@ async def _tts_say_once(tts_text: str, language: Optional[str]) -> dict:
         if str(data.get("task_id")) == task_id and not done.done():
             done.set_exception(RuntimeError(str(data.get("error") or "TTS error")))
 
-    await sio.connect(TTS_URL, transports=["websocket"])
+    await sio.connect(TTS_URL, transports=["websocket"], headers=_service_headers())
     try:
         payload: dict = {"task_id": task_id, "turn_id": f"say-{task_id[:8]}", "text": tts_text,
                          "character_id": TTS_CHARACTER_ID, "audio_format": TTS_AUDIO_FORMAT}
@@ -1860,7 +1859,7 @@ class TTSClient:
 
     async def connect(self):
         try:
-            await self.sio.connect(self.url, transports=["websocket"])
+            await self.sio.connect(self.url, transports=["websocket"], headers=_service_headers())
             self._connected = True
             logger.info(f"[tts] connected to {self.url}")
         except Exception as e:

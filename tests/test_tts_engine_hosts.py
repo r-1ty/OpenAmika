@@ -14,6 +14,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -34,9 +35,17 @@ _spec.loader.exec_module(voice)
 PAGE = "https://pages.example"                  # a site open in the browser while she runs
 
 
+class StandInSpeaker:
+    id, name, language = "MekaHime_Amika", "Amika", "ja"
+    emotions, no_clip = {"neutral1", "happy1"}, set()
+
+
 class StillLoading:
     """The voice engine while its model loads (about 20 s on a GPU): /ping answers 503 "loading"."""
     state, error = "loading", ""
+    device, gpu, half, model_version, speaker = "cpu", "", False, "v2ProPlus", None
+    load_s, warmup_s, requests, retries, ref_max_s = 0.0, 0.0, 0, 0, 15
+    ffmpeg, opus_ok, speed_ffmpeg, notes = None, False, False, {}
 
     def __init__(self):
         self.release = threading.Event()
@@ -44,6 +53,9 @@ class StillLoading:
     def load(self, character):
         self.release.wait(30)
         raise RuntimeError("stand-in engine: there is no model here")
+
+    def vram(self):
+        return {}
 
 
 @pytest.fixture
@@ -62,14 +74,19 @@ def ports(monkeypatch):
     return up
 
 
-def run_server(ports, scenario, host="127.0.0.1", cors=False):
+def run_server(ports, scenario, host="127.0.0.1", cors=False, token=""):
     """scenario(port, server) while the real Server.run() serves, with its engine still loading."""
     server = object.__new__(voice.Server)
     server.args = argparse.Namespace(host=host, port=8002, character=None, cors=cors, no_warmup=True,
-                                     speakers_dir=Path("Speakers"))
-    server.speakers = {"MekaHime_Amika": object()}
+                                     speakers_dir=Path("Speakers"), gpt_sovits_dir=Path("GPT-SoVITS"),
+                                     text_split="sentence", batch_size=4, trim_silence=True, ref_max_s=15,
+                                     dropout_guard=True, dropout_retries=2)
+    server.speakers = {"MekaHime_Amika": StandInSpeaker()}
     server.engine, server.pool = StillLoading(), ThreadPoolExecutor(1)
     server.clients, server._tasks, server.pending, server.sio = set(), set(), 0, None
+    server.started = time.time()
+    server.token = token
+    server.ffmpeg, server.opus_ok = None, False
 
     async def main():
         running = asyncio.create_task(server.run())
@@ -95,12 +112,14 @@ async def get(port, path, host, **headers):
             return response.status
 
 
-async def handshake(port, host, origin=None):
+async def handshake(port, host, origin=None, token=None):
     """The status that answers a Socket.IO WebSocket handshake, as a browser sends it: 101 when it is accepted."""
     lines = ["GET /socket.io/?EIO=4&transport=websocket HTTP/1.1", f"Host: {host}", "Upgrade: websocket",
              "Connection: Upgrade", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13"]
     if origin:
         lines.append(f"Origin: {origin}")
+    if token:
+        lines.append(f"X-Amika-Service-Token: {token}")
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
     await writer.drain()
@@ -157,6 +176,44 @@ def test_socketio_is_served_over_websocket_only(ports):
         assert transports == ["websocket"] and clients == 0, host
         assert out == {"EIO=4&transport=polling": 400, "EIO=4&transport=polling&j=0": 400,
                        "EIO=3&transport=polling&b64=1": 400, "default transports": "refused"}, host
+
+
+def test_service_token_protects_routes_and_socketio_but_not_health(ports):
+    async def scenario(port, server):
+        host = f"127.0.0.1:{port}"
+        out = {
+            "ping": await get(port, "/ping", host),
+            "health": await get(port, "/api/health", host),
+        }
+        for path in ("/", "/api/characters"):
+            out[path] = (
+                await get(port, path, host),
+                await get(port, path, host, **{"X-Amika-Service-Token": "wrong"}),
+                await get(port, path, host, **{"X-Amika-Service-Token": "svc-token"}),
+            )
+        out["handshake"] = (
+            await handshake(port, host),
+            await handshake(port, host, token="wrong"),
+            await handshake(port, host, token="svc-token"),
+        )
+        refused = socketio.AsyncClient(reconnection=False)
+        try:
+            await refused.connect(f"http://127.0.0.1:{port}", transports=["websocket"], wait_timeout=3)
+            no_token = "connected"
+        except (socketio.exceptions.ConnectionError, RuntimeError):
+            no_token = "refused"
+        accepted = socketio.AsyncClient(reconnection=False)
+        await accepted.connect(f"http://127.0.0.1:{port}", transports=["websocket"],
+                               headers={"X-Amika-Service-Token": "svc-token"})
+        gateway = (accepted.connected, len(server.clients))
+        await accepted.disconnect()
+        return out, no_token, gateway
+
+    out, no_token, gateway = run_server(ports, scenario, host="0.0.0.0", token="svc-token")
+    assert out["ping"] == 503 and out["health"] == 200
+    assert out["/"] == (403, 403, 200) and out["/api/characters"] == (403, 403, 200)
+    assert out["handshake"] == (403, 403, 101)
+    assert no_token == "refused" and gateway == (True, 1)
 
 
 def test_a_name_that_is_not_this_computers_is_refused_before_any_handler(ports):

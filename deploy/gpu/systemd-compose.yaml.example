@@ -19,7 +19,7 @@ services:
       retries: 3
       start_period: 120s
 
-  # GPT-SoVITS voice engine (vendor/tts-engine). No built-in auth: restrict 8031 by firewall to the always-on host.
+  # GPT-SoVITS voice engine (vendor/tts-engine). Requires AMIKA_SERVICE_TOKEN from .env; /ping and /api/health stay open.
   tts:
     command: ["${TTS_PYTHON}", "main.py", "--port", "8031", "--host", "${GPU_BIND_ADDR}", "--character", "MekaHime_Amika"]
     working_dir: ../../vendor/tts-engine

@@ -69,6 +69,9 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 APP = 'OpenAmika'
 LOGS = ROOT / 'logs'
 INSTANCE = LOGS / 'instance.json'
@@ -327,9 +330,9 @@ def port_move_row(move):
                           'settings.json to a port outside `netsh interface ipv4 show excludedportrange protocol=tcp`')
 
 
-def http_json(url, timeout=2):
+def http_json(url, timeout=2, headers=None):
     try:
-        with urlopen(url, timeout=timeout) as response:
+        with urlopen(Request(url, headers=headers or {}), timeout=timeout) as response:
             body = response.read()
     except Exception:
         return None
@@ -1827,6 +1830,7 @@ def hermes_checks(scfg, agent):
 def voice_checks(cfg, services):
     """[(level, name, detail)]: the voice server (installed? running?), her voice files and her Live2D model, each
     with the command that fixes it."""
+    import service_token
     out = []
     fix = setup_tts_command(cfg)
     tts_url = str(cfg.get('tts_url') or '').rstrip('/')
@@ -1838,9 +1842,10 @@ def voice_checks(cfg, services):
         ['GPT-SoVITS'] if not (gsv / 'TTS_infer_pack' / 'TTS.py').is_file() else
         ['its pretrained models'] if any(not (gsv / 'pretrained_models' / p).is_file() for p in TTS_PRETRAINED) else [])
     voice = str(cfg.get('tts_character') or 'MekaHime_Amika')
-    if http_json(tts_url + '/ping') is not None:
+    token_headers = service_token.request_headers()
+    if http_json(tts_url + '/ping', headers=token_headers) is not None:
         # something answers on her voice port: it is used as it is, so it must be a voice server that has her voice
-        listing = http_json(tts_url + '/api/characters')
+        listing = http_json(tts_url + '/api/characters', headers=token_headers)
         voices = listing.get('characters') if isinstance(listing, dict) else None
         if isinstance(voices, dict) and voice in voices:
             out.append(('ok', 'TTS (voice)', f'{tts_url} answers · voice {voice}'))
