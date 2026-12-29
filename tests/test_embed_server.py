@@ -466,3 +466,63 @@ def test_a_ledger_that_cannot_be_written_does_not_stop_the_start(tmp_path, monke
     assert embed_server.main() == 0 and loaded == [str(snap)]
     out = capsys.readouterr().out
     assert out.count("could not be remembered in") == 1 and "cannot be loaded" not in out
+
+
+def test_service_token_is_required_for_embed_requests_but_not_health():
+    srv = embed_server.make_server(StandInEncoder(), "127.0.0.1", 0, names=None, token="svc-token")
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        assert ask(port, "GET", "/health", "gpu-host:8032")[0] == 200
+        assert ask(port, "POST", "/embed", "gpu-host:8032", EMBED)[0] == 403
+        assert ask(port, "POST", "/embed", "gpu-host:8032", EMBED, {"X-Amika-Service-Token": "wrong"})[0] == 403
+        assert ask(port, "POST", "/embed", "gpu-host:8032", EMBED, {"X-Amika-Service-Token": "svc-token"})[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ipv6_and_dual_stack_binds_answer_both_families():
+    """--host :: is a dual-stack wildcard: IPv4 and IPv6 clients reach the same embedder."""
+    import socket as _socket
+    try:
+        probe = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+        try:
+            probe.bind(("::1", 0))
+        finally:
+            probe.close()
+    except OSError:
+        pytest.skip("IPv6 loopback is unavailable")
+    assert embed_server.own_names("127.0.0.1,::1") == (*embed_server.LOCAL_NAMES, "127.0.0.1", "::1")
+    assert embed_server.own_names("127.0.0.2,::1") == (*embed_server.LOCAL_NAMES, "127.0.0.2", "::1")
+    assert embed_server.own_names("0.0.0.0,::1") is None
+    assert embed_server.own_names("::1,localhost") == (*embed_server.LOCAL_NAMES, "::1")
+    encoder = StandInEncoder()
+    srv = embed_server.make_server(encoder, "::", 0, names=None, token="svc-token")
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        assert ask(port, "GET", "/health", "gpu-host:8032")[0] == 200
+        conn = http.client.HTTPConnection("::1", port, timeout=10)
+        try:
+            conn.request("GET", "/health", headers={"Host": f"[::1]:{port}"})
+            response = conn.getresponse()
+            assert response.status == 200 and json.loads(response.read())["ok"] is True
+        finally:
+            conn.close()
+        conn = http.client.HTTPConnection("::1", port, timeout=10)
+        try:
+            data = json.dumps(EMBED).encode()
+            conn.putrequest("POST", "/embed", skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", f"[::1]:{port}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("X-Amika-Service-Token", "svc-token")
+            conn.putheader("Content-Length", str(len(data)))
+            conn.endheaders(data)
+            response = conn.getresponse()
+            assert response.status == 200 and json.loads(response.read())["embeddings"] == [[1.0, 0.0, 0.0, 0.0]]
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

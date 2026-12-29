@@ -547,7 +547,7 @@ def install(g):
     # original Google call. The memory profile's embedding.json marker refuses a model switch without a
     # migration (migrate_embeddings.py), because query and document vectors must come from one model.
     embedding_provider=str(cfg.get('embedding_provider','gemini') or 'gemini').lower()
-    embedding_url=(os.getenv('AMIKA_EMBEDDING_URL') or cfg.get('embedding_url') or 'http://127.0.0.1:8011').rstrip('/')
+    embedding_url=(os.getenv('AMIKA_EMBEDDING_URL') or cfg.get('embedding_url') or 'http://127.0.0.1:8032').rstrip('/')
     embedding_model=cfg.get('embedding_model') or ('bge-m3-d768' if embedding_provider=='local' else 'gemini-embedding-2')
     g['F_EMBEDDING']={'provider':embedding_provider,'model':embedding_model,'url':embedding_url if embedding_provider=='local' else None}
     def _unit_vectors(raw,batch):
@@ -567,7 +567,9 @@ def install(g):
         if embedding_provider=='local':
             for offset in range(0,len(texts),32):
                 batch=texts[offset:offset+32]
-                data=json_call('local',embedding_model,embedding_url+'/embed',{'Content-Type':'application/json'},
+                embed_headers={'Content-Type':'application/json'}
+                if os.getenv('AMIKA_SERVICE_TOKEN'):embed_headers['X-Amika-Service-Token']=os.getenv('AMIKA_SERVICE_TOKEN')
+                data=json_call('local',embedding_model,embedding_url+'/embed',embed_headers,
                                {'texts':batch,'task_type':task_type},phase)
                 output.extend(_unit_vectors(data.get('embeddings',[]),batch))
             return output
@@ -1256,6 +1258,8 @@ def install(g):
     try:
         from f_compat import install_compat
         install_compat(g)
+        from f_providers import install_providers
+        install_providers(g)
     except Exception as error:
         print(f"[compat] endpoints not installed: {error}")
     # OpenRouter calls (streams, drains, complete() memory writes, embeddings) reach

@@ -190,6 +190,39 @@
         <div class="u-toggle-row"><span>Voice output<small>She speaks her replies aloud</small></span>
           <span class="u-switch"><input type="checkbox" id="voiceOutToggle" checked aria-label="Voice output"><i></i></span></div>
         <label class="u-field"><span>Volume</span><input type="range" id="volSlider" min="0" max="2" step="0.05" value="1"></label>
+        <div class="u-section-h">Microphone mode</div>
+        <label class="u-field"><span>How she listens</span>
+          <select id="micModeSelect">
+            <option value="toggle">Toggle — tap the mic on/off, always listening</option>
+            <option value="ptt">Push-to-talk — hold to speak</option>
+            <option value="wake">Wake word — listens locally, sends audio after the wake word</option>
+          </select></label>
+        <div id="pttFields" hidden>
+          <label class="u-field"><span>Hold key (while this page is focused)</span>
+            <select id="pttKeySelect">
+              <option value="Space">Space</option>
+              <option value="KeyV">V</option>
+              <option value="KeyB">B</option>
+            </select></label>
+          <div class="u-toggle-row"><span>Hold key enabled<small>The key above holds the mic open while pressed</small></span>
+            <span class="u-switch"><input type="checkbox" id="pttKeyCheck" checked aria-label="Hold key enabled"><i></i></span></div>
+          <div class="u-toggle-row"><span>Desktop pet hotkey<small>Global hold hotkey while her desktop window is open</small></span>
+            <span class="u-switch"><input type="checkbox" id="pttGlobalCheck" checked aria-label="Desktop pet hotkey"><i></i></span></div>
+        </div>
+        <div id="wakeFields" hidden>
+          <label class="u-field"><span>Wake word model</span>
+            <select id="wakeModelSelect">
+              <option value="hey_jarvis_v0.1.onnx">Hey Jarvis (pretrained)</option>
+              <option value="hey_amika.onnx">Hey Amika (custom model file)</option>
+            </select></label>
+          <label class="u-field"><span>Sensitivity</span>
+            <select id="wakeSensitivitySelect">
+              <option value="low">Low — fewer false wakes</option>
+              <option value="normal">Normal</option>
+              <option value="high">High — wakes more easily</option>
+            </select></label>
+        </div>
+        <p class="card-hint" id="micModeHint"></p>
         <div class="u-section-h">Devices</div>
         <label class="u-field"><span>Microphone</span><select id="micSelect"><option value="">System default</option></select></label>
         <label class="u-field"><span>Camera</span><select id="camSelect"><option value="">System default</option></select></label>
@@ -201,6 +234,7 @@
           <label class="u-field"><span>Queued context (attached to your next message)</span>
             <span class="u-inline"><input type="text" id="ctxInput" placeholder="e.g. (we're looking at the new artwork together)"><button type="button" class="u-btn" id="ctxBtn" disabled>Queue</button></span></label>
         </details>
+        <p class="card-hint" style="margin-top:10px"><a class="editorial-link" href="/logout">Sign out of this gateway</a></p>
       </div>
 
       <div class="u-tabpanel" role="tabpanel" id="tp-help" aria-labelledby="t-help" hidden>

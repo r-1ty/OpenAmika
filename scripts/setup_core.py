@@ -1272,7 +1272,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if cd:
             print(f"  0. {cd.ljust(pad)}go into her folder first: the two lines below run there")
         print(f"  1. {voice.ljust(pad)}her voice, her Live2D model and the paper doll (type yes to accept her license)")
-        print(f"  2. {start.ljust(pad)}start her; the page opens at http://localhost:53000")
+        print(f"  2. {start.ljust(pad)}start her; the page opens at http://localhost:8028")
     return rc or (1 if bad else 0)
 
 

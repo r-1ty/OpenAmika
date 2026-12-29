@@ -212,11 +212,26 @@ def normalize_usage(provider: str, usage: dict | None, model: str = "") -> dict:
     elif provider in {"ollama", "openai_compat"}:
         # Ollama's counts (f_ollama maps prompt_eval_count / eval_count onto prompt_tokens / completion_tokens).
         # Ollama reuses its own KV cache but never reports how much: these calls have no cache share.
-        # f_compat passes only prompt_tokens / completion_tokens, since its servers disagree on the cache figures.
+        # OpenAI-compatible gateways may report OpenAI-style prompt_tokens_details.cached_tokens (hosted providers);
+        # local servers usually omit it, which stays "not reported" rather than 0 % cache.
         prompt_key = "prompt_tokens" if "prompt_tokens" in raw else "prompt_eval_count"
         output_key = "completion_tokens" if "completion_tokens" in raw else "eval_count"
-        tokens["input_uncached_tokens"] = count(prompt_key, required=True)
+        prompt = count(prompt_key, required=True)
         tokens["output_tokens"] = count(output_key, required=True)
+        if provider == "openai_compat":
+            details = raw.get("prompt_tokens_details") or {}
+            details = details if isinstance(details, dict) else {}
+            cache_reported = details.get("cached_tokens") is not None
+            cached = count("cached_tokens", details)
+            if cached > prompt:
+                issues.append("cached_tokens_exceed_prompt")
+                cached = prompt
+            tokens["cache_read_tokens"] = cached
+            tokens["input_uncached_tokens"] = prompt - cached
+            cd = raw.get("completion_tokens_details") or {}
+            tokens["reasoning_tokens"] = count("reasoning_tokens", cd if isinstance(cd, dict) else {})
+        else:
+            tokens["input_uncached_tokens"] = prompt
     elif provider == "gemini":
         prompt = count("promptTokenCount", required=True)
         cached = count("cachedContentTokenCount")

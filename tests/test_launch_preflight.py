@@ -246,7 +246,7 @@ def test_a_voice_server_without_her_voice_on_her_port_is_a_problem(fresh):
 
 def test_ports_held_by_this_openamika_are_fine_and_others_are_named(fresh, monkeypatch):
     cfg = example_cfg(fresh)
-    monkeypatch.setattr(launch, "listeners", lambda: {cfg["brain_port"]: 101, cfg["chat_port"]: 202, 5215: 303})
+    monkeypatch.setattr(launch, "listeners", lambda: {cfg["brain_port"]: 101, cfg["chat_port"]: 202, cfg["messengers_port"]: 303})
     script = str(launch.ROOT / "brain" / "webui.py")
     procs = [{"pid": 101, "ppid": 1, "name": "python.exe", "exe": "python.exe",
               "cmd": f'python.exe -u "{script}"', "argv": ["python.exe", "-u", script]},    # this folder's brain
@@ -262,7 +262,7 @@ def test_ports_held_by_this_openamika_are_fine_and_others_are_named(fresh, monke
 
 def test_the_messengers_port_comes_from_settings(fresh):
     cfg = example_cfg(fresh)
-    assert launch.messengers_port(cfg) == 5215
+    assert launch.messengers_port(cfg) == 8030
     cfg["messengers_port"] = 5299
     cores = {s.name: s for s in launch.core_services(cfg, None, None)}
     assert cores["messengers"].health == "http://127.0.0.1:5299/health"

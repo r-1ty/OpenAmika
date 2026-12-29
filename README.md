@@ -122,10 +122,10 @@ Next time, just double-click `Start_OpenAmika.bat` in `C:\OpenAmika`.
 
 Takes 1 to 3 minutes (the first start is the slowest).
 
-You see: a window called **OpenAmika** with green rows. Your browser opens her page (http://localhost:53000) and her
+You see: a window called **OpenAmika** with green rows. Your browser opens her page (http://localhost:8028) and her
 first-run window asks your name and your city.
 
-- If her window says `moved to … in settings.json (chat_port)` → Windows had reserved port 53000, so she took the
+- If her window says `moved to … in settings.json (chat_port)` → Windows had reserved port 8028, so she took the
   next free one. Open the address at the top of her window.
 - If her window stops on an error → it stays open and names its log (`logs\launcher.log`). Bring that file to the
   [Discord](https://discord.gg/mekahime).
@@ -167,7 +167,7 @@ shows its last run. Her voice server is installed there without her voice (a per
 CUDA builds have not been tested on Linux yet.
 
 > **Windows-only: `Tailscale_Serve_OpenAmika.bat` and the smart home's `IoT\Setup_IoT_admin.bat`.** For your phone
-> on Linux, run `tailscale serve --bg --https=8447 http://127.0.0.1:53000` yourself (what the .bat does).
+> on Linux, run `tailscale serve --bg --https=8447 http://127.0.0.1:8028` yourself (what the .bat does).
 
 **1. Install Git and Python 3.11** (3.12 works too; 3.13+ does not, because her voice server pins `numpy 1.26.4`):
 
@@ -192,7 +192,7 @@ setups download about 16 GB (~11 GB core + ~5.5 GB voice and models).
 **3. Start, stop and check:**
 
 ```bash
-./start_openamika.sh                         # starts her; opens http://localhost:53000 (then STEP 7 for your OpenRouter key)
+./start_openamika.sh                         # starts her; opens http://localhost:8028 (then STEP 7 for your OpenRouter key)
 ./start_openamika_pet.sh                     # starts her in Desktop pet mode (launch.py --pet; see Desktop pet mode below)
 ./stop_openamika.sh                          # stops this folder's running instance
 envs/brain/bin/python launch.py --check      # checks everything without starting
@@ -254,7 +254,7 @@ It is the same update, with the same backup. After it, `Update_OpenAmika.bat` is
 through Tailscale Serve with https, the way `Tailscale_Serve_OpenAmika.bat` sets it up (a `tailscale serve --http`
 mapping is not answered). A reverse proxy of your own, or any other name, needs that name in
 `OPENAMIKA_ALLOWED_HOSTS` ([speech/README.md](speech/README.md) says how). A script of your own that posts to her
-Discord and Telegram service (port 5215) sends the header `X-Build-F-Action: messengers` and a JSON body, or it gets
+Discord and Telegram service (port 8030) sends the header `X-Build-F-Action: messengers` and a JSON body, or it gets
 `403` or `415` ([docs/MESSENGERS.md](docs/MESSENGERS.md)). The Tools page shows her helpers' keys as
 `__OPENAMIKA_KEEP_SECRET__` (a save keeps them), and the diagnose zip leaves out what she heard and said. For
 Discord, the update installs discord.py; with two or more accounts on her allow list, type your own at Setup → Text
@@ -388,7 +388,7 @@ running).
 
 Double-click `Start_OpenAmika.bat` in the OpenAmika folder (in PowerShell: `.\Start_OpenAmika.bat`; on Linux:
 `./start_openamika.sh`). One console
-starts all of her, and your browser opens **http://localhost:53000** when she is ready (if Windows reserved that
+starts all of her, and your browser opens **http://localhost:8028** when she is ready (if Windows reserved that
 port, she moves to the next free one and her console shows the address): about a minute, a few more the very first
 time. On your first visit she introduces herself and asks your name, your city and, if `brain\.env` has none yet,
 your OpenRouter key. Then press the power button and talk, or type. Click the page once so the browser lets her
@@ -418,8 +418,8 @@ To update her: [Updating her](#updating-her-keeps-her-memory).
 | `settings.json not found` | Run `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1` (Linux: `./scripts/setup_linux.sh`) first. |
 | `No Live2D model yet` on the stage, or `!! Live2D model` / `!! her voice` in `launch.py --check` | Run `envs\brain\Scripts\python.exe scripts\setup_tts.py` (Linux: `envs/brain/bin/python scripts/setup_tts.py`). |
 | `no OpenRouter key yet` (`launch.py --check`, the setup summary) | Paste your key in the first-run window, or on Setup → Brain. |
-| Her console says `moved to … in settings.json`, or `[Errno 13] … 53000` | Windows reserved that port (Hyper-V, WSL2, Docker Desktop). She moves to the next free port by herself: open the address at the top of her console. |
-| `!! TTS (voice)  port 8002 answers but has no voice MekaHime_Amika` | Another voice server uses her port (OpenSakura's uses 8002 too). Stop it, or give her another port: change `8002` in `tts_url` and in `services.tts` (`--port`, `health`) in `settings.json`. |
+| Her console says `moved to … in settings.json`, or `[Errno 13] … 8028` | Windows reserved that port (Hyper-V, WSL2, Docker Desktop). She moves to the next free port by herself: open the address at the top of her console. |
+| `!! TTS (voice)  port 8031 answers but has no voice MekaHime_Amika` | Another voice server uses her port (OpenSakura's uses 8031 too). Stop it, or give her another port: change `8031` in `tts_url` and in `services.tts` (`--port`, `health`) in `settings.json`. |
 | Every reply fails | The chat shows the provider's reason: `no credits` (OpenRouter is prepaid: add a few dollars at [openrouter.ai/settings/credits](https://openrouter.ai/settings/credits)), a model OpenRouter no longer offers (Setup → Brain → "Switch back to the OpenRouter preset"), a wrong key (paste a new one on Setup → Brain: it works at once, no restart). |
 | She answers in text but you hear nothing | Give her voice about 20 seconds after a start, then click the page once. The health light must show TTS green. |
 | Her voice spells a word in CAPITALS letter by letter | Fixed: she lower-cases shouting before she speaks. An acronym she should spell goes into `"tts_keep_caps"` in `config/word_replace.json`. |

@@ -6,7 +6,7 @@ Interactive version: open **/flow** in the running app (pan/zoom node map with f
             browser (ui/: Setup · Tools · Use  ·  /flow architecture map)
                  │  WebSocket /ws/dialog (JSON + binary PCM)  ·  HTTP /api/*
 ┌────────────────▼──────────────────────────────────────────────────────────┐
-│  SPEECH LAYER  speech/api.py        FastAPI · default port 53000          │
+│  SPEECH LAYER  speech/api.py        FastAPI · default port 8028          │
 │   SenseVoiceSmall STT (local GPU) + Silero VAD + barge-in + carry         │
 │   streaming parsers (hane_parser) · sentence splitter · word replacer     │
 │   TTS client (emotion tag + SFX + pauses) · voice adapter                 │
@@ -15,8 +15,8 @@ Interactive version: open **/flow** in the running app (pan/zoom node map with f
         │ Socket.IO client                              │ Socket.IO client
         ▼                                               ▼
 ┌───────────────────────────────┐        ┌──────────────────────────────────┐
-│  BRAIN  brain/webui.py        │        │  TTS: her voice server (:8002)   │
-│  Flask-SocketIO · port 5202   │        │  vendor/tts-engine (GPT-SoVITS)  │
+│  BRAIN  brain/webui.py        │        │  TTS: her voice server (:8031)   │
+│  Flask-SocketIO · port 8029   │        │  vendor/tts-engine (GPT-SoVITS)  │
 │  surface/deep/reflection      │        │  tts_request_gateway→audio_ready │
 │  prompts (cache-first)        │        └──────────────────────────────────┘
 │  evidence memory (memory_f/)  │
@@ -28,7 +28,7 @@ Interactive version: open **/flow** in the running app (pan/zoom node map with f
         │                              · Home Assistant, any other MCP server
         ▼ POST /embed
 ┌───────────────────────────────┐
-│  EMBEDDER  embed_server.py    │  bge-m3 → 768 dims · port 8011 · local GPU
+│  EMBEDDER  embed_server.py    │  bge-m3 → 768 dims · port 8032 · local GPU
 └───────────────────────────────┘
 ```
 
@@ -46,7 +46,7 @@ health-gated, logs in `logs/`), stopped by `Stop_OpenAmika.ps1` (Windows) or `st
 `logs/instance.json`. Ports, interpreters, TTS URL and the embedder block live in `settings.json`; the
 helpers' URLs, keys and start commands in `config/tools.json`.
 
-**Text her** (`messengers/service.py`, port 5215, [MESSENGERS.md](MESSENGERS.md)) is a second Socket.IO client of the
+**Text her** (`messengers/service.py`, port 8030, [MESSENGERS.md](MESSENGERS.md)) is a second Socket.IO client of the
 brain next to the speech layer, holding the Discord and Telegram bots. Each message she answers becomes a brain
 `message` with a `channel`, her note for the turn in `context` and, on Discord, an `origin`: who wrote it, and which
 audience may be shown it later (`brain/f_origin.py`). The brain answers `busy` while a stage turn it may not discard

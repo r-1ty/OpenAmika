@@ -945,3 +945,44 @@ def test_only_a_true_first_starts_a_source_afresh_and_it_holds_for_one_frame(loo
     feed.decode = lambda raw, source: None                  # a first frame that is no picture still starts it afresh
     first_frame(feed, "screen", 91)
     assert state.epochs["screen"] == 2 and feed.get_frame_np("screen") is None
+
+
+def test_lan_vision_requires_the_service_token_except_health():
+    seen = {"text": SEEN}
+
+    async def latest(request):
+        return JSONResponse({"description": seen["text"], "ok": True})
+
+    async def health(request):
+        return JSONResponse({"ok": True})
+
+    app = vlm.LocalHostOnly(Starlette(routes=[Route("/api/latest", latest), Route("/api/health", health)]),
+                            token="svc-token", bind_host="0.0.0.0")
+    with TestClient(app, base_url="http://gpu-host:8033") as client:
+        assert client.get("/api/latest").status_code == 403
+        assert client.get("/api/latest", headers={"X-Amika-Service-Token": "wrong"}).status_code == 403
+        assert client.get("/api/latest", headers={"X-Amika-Service-Token": "svc-token"}).status_code == 200
+        assert client.get("/api/health").status_code == 200
+
+
+def test_loopback_bind_and_local_host_accept_ipv6_spellings():
+    assert vlm._loopback_bind("127.0.0.1") and vlm._loopback_bind("::1")
+    assert vlm._loopback_bind("127.0.0.1,::1") and vlm._loopback_bind("localhost")
+    assert not vlm._loopback_bind("::") and not vlm._loopback_bind("0.0.0.0,127.0.0.1")
+    assert vlm.local_host("[::1]:8033") and vlm.local_host("[0:0:0:0:0:0:0:1]:8033")
+    assert not vlm.local_host("[::ffff:127.0.0.1]:8033")
+
+
+def test_lan_vision_accepts_bracketed_ipv6_hosts_with_the_service_token():
+    async def latest(request):
+        return JSONResponse({"description": SEEN})
+
+    async def health(request):
+        return JSONResponse({"ok": True})
+
+    app = vlm.LocalHostOnly(Starlette(routes=[Route("/api/latest", latest), Route("/api/health", health)]),
+                            token="svc-token", bind_host="::")
+    with TestClient(app, base_url="http://[fd00::2]:8033") as client:
+        assert client.get("/api/latest").status_code == 403
+        assert client.get("/api/latest", headers={"X-Amika-Service-Token": "svc-token"}).status_code == 200
+        assert client.get("/api/health").status_code == 200

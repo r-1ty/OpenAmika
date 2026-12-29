@@ -48,19 +48,16 @@ class StillLoading:
 
 @pytest.fixture
 def ports(monkeypatch):
-    """run() listens where --host says; here every site gets a free port of 127.0.0.1, listed once it is up."""
+    """run() binds through net_bind; here every listener is a free port of 127.0.0.1, listed once it is bound."""
     up = []
+    real_bind = voice.bind_tcp_sockets
 
-    class OnThisComputer(web.TCPSite):
-        def __init__(self, runner, host=None, port=None, **kwargs):
-            super().__init__(runner, "127.0.0.1", 0, **kwargs)
-            self.of_runner = runner
+    def on_this_computer(hosts, port, **kwargs):
+        sockets = real_bind(("127.0.0.1",), 0, **kwargs)
+        up.extend(sock.getsockname()[1] for sock in sockets)
+        return sockets
 
-        async def start(self):
-            await super().start()
-            up.append(self.of_runner.addresses[0][1])
-
-    monkeypatch.setattr(web, "TCPSite", OnThisComputer)
+    monkeypatch.setattr(voice, "bind_tcp_sockets", on_this_computer)
     monkeypatch.setattr(voice.LOG, "disabled", True)       # the stand-in's failed start-up is expected
     return up
 
@@ -299,3 +296,18 @@ def test_local_name(host, local):
                                         ("127.0.0.3:8002", False), ("its-own-name.example:8002", False)])
 def test_local_name_on_another_loopback_address(host, local):
     assert voice.local_name(host, voice.own_names("127.0.0.2")) is local
+
+
+@pytest.mark.parametrize("bind,names", [("127.0.0.2,::1", LOCAL | {"127.0.0.2"}),
+                                        ("::1,127.0.0.2", LOCAL | {"127.0.0.2"}),
+                                        ("0.0.0.0,::1", None), ("::1,0.0.0.0", None),
+                                        ("[::1]", LOCAL), ("localhost,127.0.0.2", LOCAL | {"127.0.0.2"})])
+def test_own_names_with_address_lists_and_brackets(bind, names):
+    got = voice.own_names(bind)
+    assert (None if got is None else set(got)) == names
+
+
+@pytest.mark.parametrize("host,local", [("[0:0:0:0:0:0:0:1]:8002", True),
+                                        ("[::1]:8002", True), ("[::ffff:127.0.0.1]:8002", False)])
+def test_local_name_accepts_expanded_ipv6_loopback(host, local):
+    assert voice.local_name(host) is local

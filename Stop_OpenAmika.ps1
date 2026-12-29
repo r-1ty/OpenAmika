@@ -103,9 +103,9 @@ Write-Host ("OpenAmika stop complete. Processes stopped: {0}" -f $stopped)
 try {
     Start-Sleep -Seconds 2      # let the stopped processes release their ports before looking
     $ports = @()
-    if ($settings.messengers_port) { $ports += [int]$settings.messengers_port } else { $ports += 5215 }
-    if ($settings.brain_port) { $ports += [int]$settings.brain_port } else { $ports += 5202 }
-    if ($settings.chat_port) { $ports += [int]$settings.chat_port } else { $ports += 53000 }
+    if ($settings.messengers_port) { $ports += [int]$settings.messengers_port } else { $ports += 8030 }
+    if ($settings.brain_port) { $ports += [int]$settings.brain_port } else { $ports += 8029 }
+    if ($settings.chat_port) { $ports += [int]$settings.chat_port } else { $ports += 8028 }
     if ($settings.embedder -and $settings.embedder.port) { $ports += [int]$settings.embedder.port }
     if ($settings.vision -and $settings.vision.port -and $settings.vision.enabled -ne $false) { $ports += [int]$settings.vision.port }
     $holders = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.LocalPort } |

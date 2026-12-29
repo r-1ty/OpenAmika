@@ -20,7 +20,7 @@ no answer about is asked once more. `decide` asks a decision server of the owner
 {"kind": "noul", "state", "question"} to <advisor_url>/decide and reads P(YES) from the probabilities it
 answers (docs/MESSENGERS.md has the protocol). Either way the request follows no redirect and at most
 MAX_ANSWER bytes of the answer are read. A decision server whose address is not this PC is asked only with
-advisor_remote; her brain is asked where HANE_URL says, set by the launcher (this PC's port 5202 when unset).
+advisor_remote; her brain is asked where HANE_URL says, set by the launcher (this PC's port 8029 when unset).
 scripts/eval_chime_advisor.py and scripts/eval_post_check.py measure both against the labeled cases in
 tests/fixtures/.
 """
@@ -42,7 +42,7 @@ from core import (ADDRESS_SHAPE, HEARD_LINE_CHARS, MAX_INCOMING, AdvisorSettings
 
 log = logging.getLogger("messengers")
 
-BRAIN_URL = os.getenv("HANE_URL", "http://127.0.0.1:5202")     # her brain; "brain" asks its /api/build_f/advise
+BRAIN_URL = os.getenv("HANE_URL", "http://127.0.0.1:8029")     # her brain; "brain" asks its /api/build_f/advise
 MAX_ANSWER = 64 * 1024              # the most of an advisor's answer that is read: a number needs a few bytes
 BRAIN_SLACK_S = 2.0                 # waited past timeout_s, so that the brain's own "timeout" answer still arrives
 NOT_THIS_PC = "advisor_url names a computer that is not this PC, and advisor_remote is not true"

@@ -2,7 +2,7 @@
 
 One process, started by launch.py next to the speech gateway (python messengers/service.py). It holds one
 Socket.IO link to the brain (its own sid, like a browser tab), a Discord bot and/or a Telegram bot from
-config/messengers.json, and a small HTTP API on 127.0.0.1:5215 for the Setup page and the launcher's light:
+config/messengers.json, and a small HTTP API on 127.0.0.1:8030 for the Setup page and the launcher's light:
 
   GET  /health             {app, ok, brain, bots, light}        the launcher reads `light` for its row
   GET  /api/status         the config (tokens masked) + live bot status  (Setup page, through the gateway)
@@ -74,8 +74,8 @@ except ImportError:                 # the Setup page says so; Telegram still wor
     discord = None
 
 APP = "OpenAmika"
-HANE_URL = os.getenv("HANE_URL", "http://127.0.0.1:5202")
-HOST, PORT = "127.0.0.1", int(os.getenv("AMIKA_MESSENGERS_PORT", "5215"))
+HANE_URL = os.getenv("HANE_URL", "http://127.0.0.1:8029")
+HOST, PORT = "127.0.0.1", int(os.getenv("AMIKA_MESSENGERS_PORT", "8030"))
 TURN_TIMEOUT_S = 150                # a deep reply with a tool phase can take a while; after this the chat is free
 LOOKUP_AGAIN_S = 600                # an allow-listed id Discord could not resolve is looked up again after this long
 BUSY_AGAIN_S = 1.0                  # a message her brain answered busy for is sent again after this long at first,

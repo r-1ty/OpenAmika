@@ -515,7 +515,7 @@ class CompatClient(OpenRouterClient):
     provider_name = "Your model server"
 
     def __init__(self, http, before_call, after_call, *, base_url, api_key="", timeout=(10, 600), event_sink=None,
-                 drainer=None):
+                 drainer=None, provider_id="", provider_name=None, options=None, conversation_id=None):
         # The parent insists on a key. Most of these servers have none, and then no Authorization header is sent
         # (_post). The caller passes a key only for the address it was entered for (saved_key).
         super().__init__(http, api_key or "local", before_call, after_call, timeout=timeout, event_sink=event_sink,
@@ -523,6 +523,17 @@ class CompatClient(OpenRouterClient):
         self.api_key = api_key or ""
         self.base_url = compat_base_url(base_url)
         self.chat_url = self.base_url + "/chat/completions"
+        # Named providers (f_providers.py): extra headers, a stable per-conversation session header (OpenCode Go),
+        # a non-generic User-Agent, and the provider id in receipts. The legacy single server passes none of these.
+        self.provider_id = provider_id or ""
+        if provider_name:
+            self.provider_name = provider_name
+        options = options if isinstance(options, dict) else {}
+        self.extra_headers = dict(options.get("headers") or {})
+        self.session_header = str(options.get("session_header") or "")
+        self.user_agent = str(options.get("user_agent") or "")
+        self.conversation_id = conversation_id or ""
+        self._request_session = ""
 
     def _chat_body(self, config, messages, *, stream, json_schema=None):
         return make_compat_body(config, messages, stream=stream)
@@ -533,7 +544,10 @@ class CompatClient(OpenRouterClient):
     def _prepare(self, config, body, metadata, url):
         handle, receipt = super()._prepare(config, body, metadata, url)
         receipt["request_id"] = "compat-" + uuid.uuid4().hex[:12]     # telemetry keys its timings by id
-        receipt["actual_provider"] = COMPAT
+        receipt["actual_provider"] = self.provider_id or COMPAT
+        if self.session_header:
+            self._request_session = (self.conversation_id or (metadata or {}).get("turn_id")
+                                     or f"openamika-{config.get('role') or 'chat'}")
         receipt["_think"] = ThinkFilter(config["role"])
         # The reservation is a placeholder, not a bound on the price, so a charge the server reports afterwards is
         # not "more than was reserved" (f_openrouter's settle step reads this).
@@ -544,6 +558,9 @@ class CompatClient(OpenRouterClient):
         raw = receipt.get("raw_usage") or {}
         counts = {k: raw[k] if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw[k] >= 0 else 0
                   for k in ("prompt_tokens", "completion_tokens")}
+        for detail in ("prompt_tokens_details", "completion_tokens_details"):
+            if isinstance(raw.get(detail), dict):
+                counts[detail] = dict(raw[detail])       # cached/reasoning token figures, when the gateway reports them
         local = is_local(self.base_url)
         charge = None if local else reported_charge(raw)
         receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
@@ -581,6 +598,12 @@ class CompatClient(OpenRouterClient):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
+        if self.extra_headers:
+            headers.update(self.extra_headers)
+        if self.session_header and self._request_session:
+            headers[self.session_header] = self._request_session
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
         for _ in range(3):
             self._adapt(body, url)
             try:

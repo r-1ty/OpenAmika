@@ -8,7 +8,7 @@ truncate to --dims -> L2 normalise again, exactly as the experiment's embed_with
 Runs with a Python that has torch + sentence-transformers (brain/requirements-embedder.txt).
 Standard library only otherwise, so it needs no FastAPI. Started by launch.py before the brain.
 
-    python -X utf8 embed_server.py --port 8011                       # serve
+    python -X utf8 embed_server.py --port 8032                       # serve
     python -X utf8 embed_server.py --check                           # imports + cached weights, no load
     python -X utf8 embed_server.py --download                        # fetch the weights now (scripts/setup_core.py)
 
@@ -43,10 +43,12 @@ spellings the Hub takes for the same repository are the pinned model.
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
 import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -58,6 +60,10 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from net_bind import bind_tcp_sockets, canonical_ip, format_url, parse_bind_hosts  # noqa: E402
+
 # The pinned files' hashes already made, remembered by size and modification time in the file the setup keeps for
 # this environment (envs/embed), so a start after the setup does not hash 2.3 GB again.
 VERIFIED = os.path.join(ROOT, "envs", "embed", "openamika-verified.json")
@@ -66,27 +72,47 @@ LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")      # the Host names this serve
 
 def own_names(bind: str):
     """The Host names a request may give the server started with --host `bind` (the voice server's rule): this PC's
-    loopback names and, for another loopback address (127.0.0.2), that address too. None for an address other machines
-    reach (0.0.0.0, ::, this PC's address on a network): opened to them on purpose, it answers any name. A --host that
-    is not an address (localhost, a host name) keeps the name check, so a spelling read the wrong way never opens it."""
-    bind = str(bind or "").strip().lower()
-    try:
-        loopback = ipaddress.ip_address(bind).is_loopback
-    except ValueError:
+    loopback names and, for another loopback address (127.0.0.2 or ::1), that address too. `bind` may be a
+    comma-separated list. None for any wildcard or address other machines reach (0.0.0.0, ::, this PC's address on a
+    network): opened to them on purpose, it answers any name. A --host that is not an address (localhost, a host name)
+    keeps the name check, so a spelling read the wrong way never opens it."""
+    hosts = parse_bind_hosts(bind)
+    if not hosts:
         return LOCAL_NAMES
-    return (*LOCAL_NAMES, bind) if loopback else None
+    extra = []
+    for raw in hosts:
+        text = raw.strip().lower()
+        try:
+            ip = ipaddress.ip_address(text.split("%", 1)[0])
+        except ValueError:
+            continue
+        target = getattr(ip, "ipv4_mapped", None) or ip
+        if not target.is_loopback:
+            return None
+        extra.append(str(target))
+    return (*LOCAL_NAMES, *extra)
 
 
 def local_host(value, names=LOCAL_NAMES) -> bool:
     """True when a request's Host header names this PC by one of `names` (any port): localhost, 127.0.0.1 or [::1].
-    A page from another site that makes its own name resolve to 127.0.0.1 sends that name instead; a request without
-    a Host is refused too."""
+    IPv6 spellings are compared as addresses (expanded loopback and IPv4-mapped IPv6 match too). A page from another
+    site that makes its own name resolve to 127.0.0.1 sends that name instead; a request without a Host is refused too."""
     if not value:
         return False
     try:
-        return urllib.parse.urlsplit("//" + value).hostname in names
+        name = urllib.parse.urlsplit("//" + value).hostname
     except ValueError:
         return False
+    if not name:
+        return False
+    try:
+        ip = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return name.lower() in names
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        return False                    # an IPv4-mapped literal is not one of this PC's loopback Host names
+    wanted = canonical_ip(name)
+    return any(canonical_ip(candidate) == wanted for candidate in names)
 
 
 def offline() -> str:
@@ -202,13 +228,67 @@ class LocalEncoder:
 _BY_BIND = object()
 
 
-def make_server(encoder, host: str, port: int, names=_BY_BIND) -> ThreadingHTTPServer:
+TOKEN_HEADER = "X-Amika-Service-Token"
+TOKEN_ENV = "AMIKA_SERVICE_TOKEN"
+
+
+class _PreboundHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer over a socket already bound/listening by net_bind (IPv4, IPv6 or dual-stack)."""
+
+    def __init__(self, sock, handler):
+        self.address_family = sock.family
+        super().__init__(sock.getsockname(), handler, bind_and_activate=False)
+        old = self.socket
+        self.socket = sock
+        try:
+            old.close()
+        except OSError:
+            pass
+        self.server_name = socket.getfqdn(sock.getsockname()[0])
+        self.server_port = sock.getsockname()[1]
+
+
+class _ServerGroup:
+    """Several listening sockets (one address per listener) behind the HTTPServer interface."""
+
+    def __init__(self, servers):
+        self.servers = list(servers)
+
+    @property
+    def server_address(self):
+        return self.servers[0].server_address
+
+    def serve_forever(self, poll_interval=0.5):
+        threads = []
+        for server in self.servers[1:]:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": poll_interval}, daemon=True)
+            thread.start()
+            threads.append(thread)
+        try:
+            self.servers[0].serve_forever(poll_interval=poll_interval)
+        finally:
+            for thread in threads:
+                thread.join(timeout=2)
+
+    def shutdown(self):
+        for server in self.servers:
+            server.shutdown()
+
+    def server_close(self):
+        for server in self.servers:
+            server.server_close()
+
+
+def make_server(encoder, host: str, port: int, names=_BY_BIND, token=None) -> ThreadingHTTPServer:
     """HTTP server bound to `encoder` (anything with .encode(texts, task_type), .token_count(texts),
     .model_id, .tag, .dims, .device, .loaded_s). Tests inject a fake encoder. names: the Host names it answers,
-    own_names(host) unless given (None: any name), so a test can bind 127.0.0.1 and answer as an open server."""
+    own_names(host) unless given (None: any name), so a test can bind 127.0.0.1 and answer as an open server.
+    token: required on POST /embed (X-Amika-Service-Token); None reads AMIKA_SERVICE_TOKEN. Empty = no check
+    (loopback/single-host use); a LAN deployment sets the shared token."""
     started = time.time()
     counter = {"requests": 0, "errors": 0}
     names = own_names(host) if names is _BY_BIND else names
+    token = (os.getenv(TOKEN_ENV, "") if token is None else token) or ""
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "amika-embed/1"
@@ -244,6 +324,12 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND) -> ThreadingHTTPS
                                          "(the request carries an Origin header)")
             return False
 
+        def _token_ok(self) -> bool:
+            if not token:
+                return True
+            got = self.headers.get(TOKEN_HEADER, "")
+            return hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
+
         def do_GET(self):
             if self._foreign():
                 return
@@ -258,6 +344,10 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND) -> ThreadingHTTPS
                 return
             if self.path.split("?")[0] != "/embed":
                 return self._send(404, {"ok": False, "error": "unknown path"})
+            if not self._token_ok():
+                counter["errors"] += 1
+                self._refuse(403, "A valid service token is required.")
+                return
             # a web page's form post or no-cors fetch can send only text/plain, form or multipart bodies
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 counter["errors"] += 1
@@ -291,7 +381,20 @@ def make_server(encoder, host: str, port: int, names=_BY_BIND) -> ThreadingHTTPS
                              "usage": {"prompt_tokens": tokens, "completion_tokens": 0, "total_tokens": tokens},
                              "ms": round((time.perf_counter() - t0) * 1000.0, 1)})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    hosts = parse_bind_hosts(host) or ("127.0.0.1",)
+    sockets = bind_tcp_sockets(hosts, port)
+    servers = []
+    try:
+        for sock in sockets:
+            servers.append(_PreboundHTTPServer(sock, Handler))
+    except Exception:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raise
+    return servers[0] if len(servers) == 1 else _ServerGroup(servers)
 
 
 def check(model_id: str) -> int:
@@ -377,9 +480,10 @@ def main() -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--max-length", type=int, default=1024)
     ap.add_argument("--host", default="127.0.0.1",
-                    help="bind address: 127.0.0.1 answers this PC's own names only; 0.0.0.0 or this PC's network "
-                         "address opens it to other machines, by any name (a request with an Origin is refused either way)")
-    ap.add_argument("--port", type=int, default=8011)
+                    help="bind address or comma-separated list: 127.0.0.1 answers this PC's own names only; :: is a "
+                         "dual-stack wildcard; 0.0.0.0, this PC's address or :: opens it to other machines, by any name "
+                         "(a request with an Origin is refused either way)")
+    ap.add_argument("--port", type=int, default=8032)
     ap.add_argument("--check", action="store_true", help="verify imports and cached weights, then exit")
     ap.add_argument("--download", action="store_true", help="download the weights into the Hugging Face cache, then exit")
     args = ap.parse_args()
@@ -406,7 +510,9 @@ def main() -> int:
                            source=snapshot or "")
     log(f"loaded in {encoder.loaded_s:.1f}s; native dims {encoder.native}; max_seq_length {encoder.model.max_seq_length}")
     server = make_server(encoder, args.host, args.port)
-    log(f"serving http://{args.host}:{args.port} (GET /health, POST /embed)")
+    actual_port = getattr(server, "server_address", (None, args.port))[1]
+    urls = ", ".join(format_url("http", host, actual_port) for host in (parse_bind_hosts(args.host) or ("127.0.0.1",)))
+    log(f"serving {urls} (GET /health, POST /embed)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

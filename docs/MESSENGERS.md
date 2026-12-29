@@ -331,12 +331,12 @@ is yours (two or more people on the list and no id typed): those turns carry no 
 window on this PC, the same (on Linux, the `curl` line in a terminal):
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:5202/api/build_f/forget" -ContentType "application/json" `
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8029/api/build_f/forget" -ContentType "application/json" `
   -Headers @{ "X-Build-F-Action" = "forget-person" } -Body '{"account": "123456789012345678", "confirmation": "FORGET"}'
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:5202/api/build_f/forget -H 'Content-Type: application/json' \
+curl -X POST http://127.0.0.1:8029/api/build_f/forget -H 'Content-Type: application/json' \
   -H 'X-Build-F-Action: forget-person' --data '{"account": "123456789012345678", "confirmation": "FORGET"}'
 ```
 
@@ -469,7 +469,7 @@ reads (`MAX_INCOMING`), and the split of her replies at 2000 (Discord) and 4096 
 
 ## The service's HTTP routes
 
-`127.0.0.1:5215` (another port: `messengers_port` in `settings.json`, passed as `AMIKA_MESSENGERS_PORT`; the gateway's
+`127.0.0.1:8030` (another port: `messengers_port` in `settings.json`, passed as `AMIKA_MESSENGERS_PORT`; the gateway's
 `AMIKA_MESSENGERS_URL` must match).
 
 | Route | What |
@@ -488,12 +488,12 @@ page goes through the speech gateway (`/api/build_f/messengers`, `/api/build_f/m
 (`Content-Type: application/json`), at most 65536 bytes; without them it is refused (403, 415, 413). From a script:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:5215/api/text" -ContentType "application/json" `
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8030/api/text" -ContentType "application/json" `
   -Headers @{ "X-Build-F-Action" = "messengers" } -Body '{"text": "hi"}'
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:5215/api/text -H 'Content-Type: application/json' -H 'X-Build-F-Action: messengers' \
+curl -X POST http://127.0.0.1:8030/api/text -H 'Content-Type: application/json' -H 'X-Build-F-Action: messengers' \
   --data '{"text": "hi"}'
 ```
 

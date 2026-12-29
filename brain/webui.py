@@ -2434,7 +2434,7 @@ def _stream_gemini(parts: dict, model: str):
 @app.route("/")
 def index():
     from flask import redirect
-    return redirect(os.getenv("AMIKA_CHAT_URL", "http://localhost:52000"))
+    return redirect(os.getenv("AMIKA_CHAT_URL", "http://localhost:8028"))
 
 
 def _pick_stream(p, cfg, api_key: str = None):
@@ -3865,7 +3865,7 @@ if __name__ == "__main__":
           f"{'on' if F_IDLE_REFLECTION else 'off'}, reflection-initiated speech "
           f"{'on' if F_AUTO_OPEN else 'off'}; self-continuation and legacy consolidation disabled.")
     host = os.getenv("HANE_HOST", "127.0.0.1")
-    port = int(os.getenv("HANE_PORT", "5201"))
+    port = int(os.getenv("HANE_PORT", "8029"))
     print(f"[{APP_NAME} Hane] http://{host}:{port}")
     socketio.run(app, host=host, port=port, debug=False, use_reloader=False,
                  allow_unsafe_werkzeug=True)

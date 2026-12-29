@@ -12,6 +12,7 @@
   <div class="oa-page-head rv" style="--d:0">
     <h1>Set <em>her</em> up</h1>
     <p class="sub">Connect the pieces — speech, voice, brain, body — and shape who she is.</p>
+    <p class="card-hint" style="margin-top:6px"><a class="editorial-link" href="/logout">Sign out of this gateway</a></p>
   </div>
 
   <!-- health -->
@@ -33,6 +34,7 @@
       <b>reflection</b> coaches between turns, <b>memory writer</b> remembers. By default all of them run on your OpenRouter key (recommended); a local Ollama model can take any of them below.
     </p>
     <div class="model-summary" id="modelSummary"><span class="card-hint">Loading current models…</span></div>
+    <p class="card-hint" id="tokenSummary" style="margin-top:6px">Token usage: loading…</p>
     <div class="prov-switch" id="provSwitch" style="margin:12px 0;">
       <button type="button" class="prov" id="provOpenrouter" data-prov="openrouter"><b>OpenRouter</b><span>recommended · her tested models · a few dollars a month</span></button>
       <button type="button" class="prov" id="provOllama" data-prov="ollama"><b>Ollama</b><span>fully local · a 27B+ model · a 32 GB GPU or a second PC</span></button>
@@ -111,6 +113,33 @@
         zero</b>. A hosted API is counted only when it reports its charge with each answer (xAI does); otherwise it shows
         zero too, and bills you on its own account.
       </p>
+    </div>
+    <div id="providersPanel" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--line, #352f42);">
+      <p class="card-hint" style="margin-bottom:8px">
+        <b>Other OpenAI-compatible providers</b> — OpenCode Go, Vercel AI Gateway, or any other gateway with
+        <code>/chat/completions</code> and <code>/models</code>. Each keeps its own key in <code>brain/.env</code>,
+        bound to the address it was entered for. Token counts are recorded; dollar cost is not tracked for these
+        providers.
+      </p>
+      <div class="form-row" style="margin-bottom:8px; flex-wrap:wrap;">
+        <div class="field" style="flex:1 1 160px"><label>Name</label>
+          <input type="text" id="provName" placeholder="OpenCode Go" autocomplete="off"></div>
+        <div class="field" style="flex:2 1 260px"><label>Base URL</label>
+          <input type="text" id="provUrl" placeholder="https://opencode.ai/inference/go/openai/v1" autocomplete="off"></div>
+        <div class="field" style="flex:1 1 180px"><label>API key</label>
+          <input type="password" id="provKey" placeholder="saved for this address" autocomplete="off"></div>
+      </div>
+      <div class="form-row" style="margin-bottom:8px; flex-wrap:wrap;">
+        <div class="field" style="flex:1 1 160px"><label>Session header <span class="card-hint">(optional)</span></label>
+          <input type="text" id="provSessionHeader" placeholder="x-opencode-session" autocomplete="off"></div>
+        <div class="field" style="flex:1 1 160px"><label>User-Agent <span class="card-hint">(optional)</span></label>
+          <input type="text" id="provUserAgent" placeholder="OpenAmika/1.0" autocomplete="off"></div>
+        <button class="btn small primary" id="provDetect">Detect models &amp; save</button>
+        <button class="btn small" id="provPresetOpenCode" type="button">OpenCode Go</button>
+        <button class="btn small" id="provPresetVercel" type="button">Vercel</button>
+      </div>
+      <p class="card-hint" id="provStatus"></p>
+      <div id="providersList"></div>
     </div>
     <div data-pro>
       <div class="form-row" style="margin:14px 0;">

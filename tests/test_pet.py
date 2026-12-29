@@ -42,8 +42,8 @@ class AddressTests(unittest.TestCase):
             path.write_text("﻿" + json.dumps({"chat_port": 53010}), "utf-8")      # a BOM, as Notepad saves it
             self.assertEqual(pet.chat_url(path), "http://localhost:53010")
             path.write_text("{not json", "utf-8")
-            self.assertEqual(pet.chat_url(path), "http://localhost:53000")
-            self.assertEqual(pet.chat_url(Path(tmp) / "missing.json"), "http://localhost:53000")
+            self.assertEqual(pet.chat_url(path), "http://localhost:8028")
+            self.assertEqual(pet.chat_url(Path(tmp) / "missing.json"), "http://localhost:8028")
 
     def test_pet_url(self):
         self.assertEqual(pet.pet_url("http://localhost:53000/"), "http://localhost:53000/use?pet=1")

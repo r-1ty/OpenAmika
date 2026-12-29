@@ -248,7 +248,7 @@ def own_port_settings(raw):
             continue
         if keys[0] == 'vision' and not holder.get('enabled', True):
             continue
-        port = holder.get(keys[-1]) or (5215 if keys == ('messengers_port',) else None)
+        port = holder.get(keys[-1]) or (8030 if keys == ('messengers_port',) else None)
         if isinstance(port, (int, str)) and str(port).isdigit():
             out.append((label, keys, int(port)))
     tts_port = urlsplit(str(raw.get('tts_url') or '')).port
@@ -838,11 +838,11 @@ def her_clock(zone_info=None):
 
 
 def messengers_port(cfg):
-    """The Discord / Telegram service's port: settings.json "messengers_port" (default 5215)."""
+    """The Discord / Telegram service's port: settings.json "messengers_port" (default 8030)."""
     try:
-        return int(cfg.get('messengers_port') or 5215)
+        return int(cfg.get('messengers_port') or 8030)
     except (TypeError, ValueError):
-        return 5215
+        return 8030
 
 
 def linux_core_script(proc):

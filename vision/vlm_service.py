@@ -48,13 +48,14 @@ cache is shared); offline, it stops the load instead, and nothing is written (no
 ledger of the hashes made). The other models are not pinned: they load by name, from main.
 
 Launch (normally done by launch.py from the `vision` block in settings.json):
-    python vlm_service.py --port 8014 --feed-url ws://127.0.0.1:53000/ws/vlm_feed
+    python vlm_service.py --port 8033 --feed-url ws://127.0.0.1:8028/ws/vlm_feed
     python vlm_service.py --download --model qwen3-vl-2b     # fetch the weights now (scripts/setup_core.py)
 """
 from __future__ import annotations
 
 import argparse
 import gc
+import ipaddress
 import json
 import os
 import sys
@@ -68,6 +69,10 @@ from typing import Any, Optional
 # Heavy imports happen in main()/load() so --check stays fast.
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from net_bind import bind_tcp_sockets, canonical_ip, is_loopback_host, parse_bind_hosts  # noqa: E402
+
 # The pinned files' hashes already made, remembered by size and modification time in the file the setup keeps for
 # this environment (envs/vision), so a start after the setup does not hash 4.3 GB again.
 VERIFIED = ROOT / "envs" / "vision" / "openamika-verified.json"
@@ -76,37 +81,71 @@ LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")      # the Host names this servi
 
 def local_host(value) -> bool:
     """True when a request's Host header names this PC by a loopback name: localhost, 127.0.0.1 or [::1], any port.
-    A page from another site that makes its own name resolve to 127.0.0.1 sends that name instead; a request without
-    a Host is refused too."""
+    IPv6 spellings are compared as addresses (expanded loopback and IPv4-mapped IPv6 match too). A page from another
+    site that makes its own name resolve to 127.0.0.1 sends that name instead; a request without a Host is refused too."""
     if not value:
         return False
     try:
-        return urllib.parse.urlsplit("//" + value).hostname in LOCAL_NAMES
+        name = urllib.parse.urlsplit("//" + value).hostname
     except ValueError:
         return False
+    if not name:
+        return False
+    try:
+        ip = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return name.lower() in LOCAL_NAMES
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        return False
+    wanted = canonical_ip(name)
+    return any(canonical_ip(candidate) == wanted for candidate in LOCAL_NAMES)
+
+
+def _loopback_bind(host: str) -> bool:
+    """True when every --host entry is a loopback address or localhost (the default, local-only mode)."""
+    hosts = parse_bind_hosts(host)
+    return bool(hosts) and all(is_loopback_host(entry) for entry in hosts)
 
 
 class LocalHostOnly:
-    """ASGI middleware around the app: a request whose Host is not this PC's loopback name (see local_host) gets 400,
-    and a WebSocket handshake with one is refused before it is accepted. Plain ASGI messages, so it works with
-    whichever Starlette the vision environment has."""
+    """ASGI middleware around the app. With a loopback bind (the default) a request whose Host is not this PC's
+    loopback name gets 400 and a WebSocket handshake is refused before it is accepted. When a service token is
+    configured, every route except GET /api/health and every WebSocket handshake needs X-Amika-Service-Token (a LAN
+    deployment binds a LAN address and sets AMIKA_SERVICE_TOKEN). Plain ASGI messages, so it works with whichever
+    Starlette the vision environment has."""
 
-    def __init__(self, app):
+    TOKEN_HEADER = "x-amika-service-token"
+
+    def __init__(self, app, token: str = "", bind_host: str = "127.0.0.1"):
         self.app = app
+        self.token = token or ""
+        self.loopback_only = _loopback_bind(bind_host)
+
+    async def _refuse(self, scope, send, status: int, text: str):
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = text.encode("utf-8")
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in ("http", "websocket"):
-            host = next((v.decode("latin-1") for k, v in scope.get("headers") or () if k == b"host"), None)
-            if not local_host(host):
-                if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 1008})
-                    return
-                body = b"this service answers requests to 127.0.0.1 or localhost only"
-                await send({"type": "http.response.start", "status": 400,
-                            "headers": [(b"content-type", b"text/plain; charset=utf-8"),
-                                        (b"content-length", str(len(body)).encode())]})
-                await send({"type": "http.response.body", "body": body})
+            headers = {}
+            for k, v in scope.get("headers") or ():
+                headers.setdefault(k.decode("latin-1").lower(), v.decode("latin-1"))
+            host = headers.get("host")
+            if self.loopback_only and not local_host(host):
+                await self._refuse(scope, send, 400, "this service answers requests to 127.0.0.1 or localhost only")
                 return
+            if self.token and not (scope["type"] == "http" and (scope.get("path") or "") == "/api/health"):
+                got = headers.get(self.TOKEN_HEADER, "")
+                import hmac
+                if not hmac.compare_digest(got.encode("utf-8"), self.token.encode("utf-8")):
+                    await self._refuse(scope, send, 403, "A valid service token is required.")
+                    return
         await self.app(scope, receive, send)
 
 
@@ -425,10 +464,11 @@ class FeedSubscriber:
     """JPEG frames from the gateway relay WebSocket; reconnects forever. It keeps the newest frame of each kind
     (SOURCES): a frame is the camera's unless the message right before it named another source."""
 
-    def __init__(self, state: State, ws_url: str, limits: Optional[dict] = None):
+    def __init__(self, state: State, ws_url: str, limits: Optional[dict] = None, token: Optional[str] = None):
         self._state = state
         # asked for by name: the gateway sends a screen's frames only to a subscriber that knows them
         self._ws_url = ws_url + ("&" if "?" in ws_url else "?") + "sources=" + ",".join(SOURCES)
+        self._token = (os.getenv("AMIKA_SERVICE_TOKEN", "") if token is None else token) or ""
         self._limits = dict(FRAME_LIMITS, **(limits or {}))
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -513,7 +553,10 @@ class FeedSubscriber:
         while self._running:
             ws = None
             try:
-                ws = websocket.create_connection(self._ws_url, timeout=5)
+                connect = {"timeout": 5}
+                if self._token:
+                    connect["header"] = [f"X-Amika-Service-Token: {self._token}"]
+                ws = websocket.create_connection(self._ws_url, **connect)
             except Exception:
                 self._state.feed_connected = False
                 time.sleep(delay)
@@ -544,6 +587,28 @@ class FeedSubscriber:
                     pass
             if self._running:
                 time.sleep(0.5)
+
+
+async def serve_feed(websocket, feed: FeedSubscriber, state: State):
+    """Accept frames pushed by the gateway (listen mode, /ws/feed): the same text/binary contract the outbound
+    FeedSubscriber socket reads. LocalHostOnly has already checked the service token on the handshake."""
+    await websocket.accept()
+    state.feed_connected = True
+    feed._next_source, feed._next_first = "camera", False
+    try:
+        while True:
+            message = await websocket.receive()
+            kind = message.get("type")
+            if kind == "websocket.disconnect":
+                break
+            if message.get("text") is not None:
+                feed.on_text(message["text"])
+            elif message.get("bytes") is not None:
+                feed.on_frame(message["bytes"])
+    except Exception:
+        pass
+    finally:
+        state.feed_connected = False
 
 
 class InferenceLoop:
@@ -765,9 +830,17 @@ def download(key: str) -> int:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8014)
+    parser.add_argument("--host", default=os.getenv("AMIKA_VLM_HOST", "127.0.0.1"),
+                        help="bind address or comma-separated list (loopback entries = local-only Host check; LAN "
+                             "address, :: or 0.0.0.0 = token required; :: alone is a dual-stack wildcard)")
+    parser.add_argument("--port", type=int, default=8033)
     parser.add_argument("--model", default="qwen3-vl-2b", choices=sorted(MODELS))
-    parser.add_argument("--feed-url", default="ws://127.0.0.1:53000/ws/vlm_feed")
+    parser.add_argument("--feed-url", default="ws://127.0.0.1:8028/ws/vlm_feed",
+                        help="gateway feed address (connect mode; ignored in listen mode)")
+    parser.add_argument("--feed-mode", choices=("connect", "listen"),
+                        default=os.getenv("VLM_FEED_MODE", "connect"),
+                        help="connect: this service dials the gateway's /ws/vlm_feed (same host); listen: the gateway "
+                             "pushes to this service's token-guarded /ws/feed (GPU host; gateway stays loopback-only)")
     parser.add_argument("--max-tokens", type=int, default=60)
     parser.add_argument("--max-dps", type=float, default=1.0,
                         help="max descriptions per second (GPU duty-cycle cap)")
@@ -803,13 +876,21 @@ def main():
     model.load()
     print(f"[vlm] model ready in {time.time() - t0:.1f}s", flush=True)
 
-    feed = FeedSubscriber(state, args.feed_url)
-    feed.start()
+    service_token = os.getenv("AMIKA_SERVICE_TOKEN", "")
+    if args.feed_mode == "listen" and not service_token:
+        raise SystemExit("vision --feed-mode listen requires AMIKA_SERVICE_TOKEN")
+    feed = FeedSubscriber(state, args.feed_url, token=service_token)
+    if args.feed_mode == "connect":
+        feed.start()
     InferenceLoop(model, feed, state, DEFAULT_PROMPT_ZH,
                   args.max_dps, args.change_threshold).start()
 
     app = FastAPI(title="OpenAmika Vision")
-    app.add_middleware(LocalHostOnly)      # only requests addressed to 127.0.0.1 / localhost / [::1]
+    app.add_middleware(LocalHostOnly, token=service_token, bind_host=args.host)
+
+    @app.websocket("/ws/feed")
+    async def ws_feed(websocket):
+        await serve_feed(websocket, feed, state)
 
     @app.get("/api/latest")
     def api_latest():
@@ -828,7 +909,18 @@ def main():
             "frames_seen": state.frames_seen,
         })
 
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    hosts = parse_bind_hosts(args.host) or ("127.0.0.1",)
+    sockets = bind_tcp_sockets(hosts, args.port)
+    config = uvicorn.Config(app, host=hosts[0], port=args.port, log_level="warning")
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=sockets)
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

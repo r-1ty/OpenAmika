@@ -38,6 +38,10 @@ If you publish your own app or content built with the Cubism SDK, read Live2D's 
 | QtPy | same, Linux only | MIT |
 | What pip installs with those (their own dependencies): bottle, proxy_tools and typing_extensions (pywebview); PyQt6-sip (PyQt6); packaging (QtPy); clr_loader, cffi and pycparser (pythonnet, Windows) | same | each under its own license, as its PyPI page names it (`python -m pip show <name>` in `envs/brain`); this table names the licenses of the packages above only |
 
+| openWakeWord browser port (`openwakeword-web`, `ui/vendor/wake/oww/`) | vendored in this repository | Apache-2.0 |
+| onnxruntime-web WASM runtime (`ui/vendor/wake/ort/`) | vendored in this repository | MIT |
+| openWakeWord model files (melspectrogram, embedding, pretrained wake words, e.g. hey_jarvis) | `scripts/setup_wakeword.py` (downloaded from the openWakeWord v0.5.1 release) | Apache-2.0 (see the openWakeWord repository) |
+
 Model licenses can change; the model card on Hugging Face (or ModelScope) is authoritative.
 
 The desktop pet's packages are not in this repository and no setup installs them. They are downloaded from PyPI into

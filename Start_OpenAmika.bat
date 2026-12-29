@@ -32,4 +32,4 @@ rem the launcher's window waits for Enter after a failure instead of closing (la
 set "OPENAMIKA_PAUSE_ON_ERROR=1"
 start "OpenAmika" "%PY%" -X utf8 "%~dp0launch.py" %*
 echo OpenAmika is starting in its own window. Your browser opens her page when she is ready; its address is at the
-echo top of that window (http://localhost:53000 unless Windows reserved that port and she moved to another one).
+echo top of that window (http://localhost:8028 unless Windows reserved that port and she moved to another one).

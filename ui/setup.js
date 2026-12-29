@@ -259,6 +259,8 @@
     }
     loadOllama();
     loadCompat();
+    loadProviders();
+    loadTokenSummary();
     const presets = $("presetSelect");
     presets.replaceChildren(...(Array.isArray(modelData.presets) ? modelData.presets : []).map((p) => {
       const name = (p && p.name) || String(p);
@@ -442,6 +444,102 @@
       toast("She now thinks on " + model + ".");
       loadModels(); loadCompat();
     });
+  });
+
+  // ── named OpenAI-compatible providers (OpenCode Go, Vercel AI Gateway, …) ──
+  async function loadTokenSummary() {
+    const line = $("tokenSummary");
+    try {
+      const data = await getJSON("/api/build_f/tokens");
+      const fmt = (n) => Number(n || 0).toLocaleString();
+      const part = (label, g) => label + ": " + fmt(g.total_tokens) + " tokens (" + fmt(g.input_uncached_tokens) +
+        " in, " + fmt(g.cache_read_tokens) + " cached, " + fmt(g.output_tokens) + " out; " + fmt(g.requests) + " calls)";
+      const pieces = [part("All time", data.lifetime || {}), part("Since reset", data.display || {})];
+      const rows = (data.by_model_lifetime || []).slice(0, 6).map((r) =>
+        (r.model || r.provider) + " — " + fmt(r.total_tokens) + " tokens (" + fmt(r.requests) + ")");
+      line.textContent = "Token usage — " + pieces.join(" · ") + (rows.length ? " · " + rows.join(" · ") : "");
+    } catch (error) {
+      line.textContent = "Token usage unavailable: " + (error.message || error);
+    }
+  }
+
+  async function loadProviders() {
+    const box = $("providersList");
+    let data;
+    try {
+      data = await getJSON("/api/build_f/providers");
+    } catch (error) {
+      $("provStatus").textContent = "provider status unavailable: " + (error.message || error);
+      return;
+    }
+    const list = Array.isArray(data.providers) ? data.providers : [];
+    if (!list.length) {
+      box.replaceChildren(el("p", { class: "card-hint", text: "No named providers yet. Add one above — OpenCode Go and Vercel AI Gateway presets fill the address for you." }));
+      return;
+    }
+    box.replaceChildren(...list.map((p) => {
+      const head = el("div", { class: "card-hint", style: "margin-bottom:6px;" });
+      head.textContent = p.name + " · " + p.base_url + " · " + (p.key_saved ? "key saved" : "no key") + " · " +
+        (p.models || []).length + " model(s)" + ((p.in_use || []).length ? " · in use: " + p.in_use.join(", ") : "");
+      const select = el("select");
+      select.replaceChildren(...((p.models || []).length ? p.models.map((m) => el("option", { value: m, text: m }))
+                                                        : [el("option", { value: "", text: "— detect models first —" })]));
+      const use = el("button", { type: "button", class: "btn small primary", text: "Use this model" });
+      use.disabled = !(p.models || []).length;
+      use.addEventListener("click", () => {
+        const model = select.value;
+        if (!model) { toast("Detect models first.", true); return; }
+        switchModels("/api/build_f/providers/use", "providers-use", { provider: p.id, model }, () => {
+          toast("She now thinks on " + model + " (" + p.name + ").");
+          loadModels(); loadProviders(); loadTokenSummary();
+        });
+      });
+      const del = el("button", { type: "button", class: "btn small", text: "Remove" });
+      del.addEventListener("click", async () => {
+        del.disabled = true;
+        try {
+          await postAction("/api/build_f/providers/delete", "providers-delete", { id: p.id });
+          toast("Removed " + p.name + ".");
+          loadProviders(); loadModels(); loadTokenSummary();
+        } catch (error) { toast(String(error.message || error), true); del.disabled = false; }
+      });
+      const row = el("div", { class: "form-row", style: "margin-bottom:6px;" },
+        el("div", { class: "field", style: "flex:2" }, select), use, del);
+      return el("div", { style: "margin:10px 0; padding:10px; border:1px solid var(--line, #352f42); border-radius:10px;" }, head, row);
+    }));
+  }
+
+  $("provPresetOpenCode").addEventListener("click", () => {
+    $("provName").value = "OpenCode Go";
+    $("provUrl").value = "https://opencode.ai/inference/go/openai/v1";
+    $("provSessionHeader").value = "x-opencode-session";
+    $("provUserAgent").value = "OpenAmika/1.0";
+  });
+  $("provPresetVercel").addEventListener("click", () => {
+    $("provName").value = "Vercel AI Gateway";
+    $("provUrl").value = "https://ai-gateway.vercel.sh/v1";
+    $("provSessionHeader").value = "";
+    $("provUserAgent").value = "OpenAmika/1.0";
+  });
+  $("provDetect").addEventListener("click", async () => {
+    const name = $("provName").value.trim(), base_url = $("provUrl").value.trim();
+    if (!name || !base_url) { toast("Give the provider a name and base URL.", true); return; }
+    const options = {};
+    if ($("provSessionHeader").value.trim()) options.session_header = $("provSessionHeader").value.trim();
+    if ($("provUserAgent").value.trim()) options.user_agent = $("provUserAgent").value.trim();
+    $("provDetect").disabled = true;
+    $("provStatus").textContent = "asking " + base_url + "…";
+    try {
+      const r = await postAction("/api/build_f/providers/detect", "providers-detect",
+        { name, base_url, api_key: $("provKey").value.trim(), options });
+      $("provKey").value = "";
+      const n = (r.provider && r.provider.models || []).length;
+      $("provStatus").textContent = r.provider ? r.provider.name + ": " + n + " model(s) detected" : "";
+      toast(n ? n + " model(s) detected — pick one in the provider list." : "The provider answered, but lists no chat models.", !n);
+      await loadProviders();
+      loadModels(); loadTokenSummary();
+    } catch (error) { $("provStatus").textContent = String(error.message || error); toast(String(error.message || error), true); }
+    finally { $("provDetect").disabled = false; }
   });
 
   // ── OpenRouter API key ──

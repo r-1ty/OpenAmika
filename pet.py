@@ -5,7 +5,7 @@
 
     envs\\brain\\Scripts\\python.exe pet.py           her window on Windows, for the OpenAmika that runs from this folder
     envs/brain/bin/python pet.py                    her window on Linux
-    ... --url http://localhost:53000                another address (default: settings.json "chat_port")
+    ... --url http://localhost:8028                another address (default: settings.json "chat_port")
     python launch.py --pet, Start_OpenAmika_Pet.bat, ./start_openamika_pet.sh
                                                     start everything, then this window instead of the browser page
     the Use page's "Desktop pet" button             the same window, opened from the web UI (she moves there and back)
@@ -103,8 +103,8 @@ QT_PROCESS = 'QtWebEngineProc'   # the kernel's name for QtWebEngineProcess (15 
 
 # ── plain helpers (no pywebview, no Windows; tests/test_pet.py) ─────────────────────────────────────────────────
 def chat_url(settings_path: Path) -> str:
-    """The web UI's address, as launch.py opens it: http://localhost:<settings.json chat_port> (default 53000)."""
-    port = 53000
+    """The web UI's address, as launch.py opens it: http://localhost:<settings.json chat_port> (default 8028)."""
+    port = 8028
     try:
         port = int(json.loads(Path(settings_path).read_text(encoding='utf-8-sig')).get('chat_port') or port)
     except (OSError, ValueError, TypeError, AttributeError):
@@ -140,7 +140,7 @@ def same_origin(url: str, base: str) -> bool:
 
 def permission_line(origin, kind, granted: bool) -> str:
     """Linux: pet.log's line for one request of a page in her window that prepare_linux()'s rule answered, e.g.
-    "pet: http://localhost:53000 asked for MediaAudioCapture: allowed". kind is Qt's permission type or feature (its
+    "pet: http://localhost:8028 asked for MediaAudioCapture: allowed". kind is Qt's permission type or feature (its
     name), so the log says which device a page wanted, whose page it was, and what her window answered."""
     name = getattr(kind, 'name', None) or str(kind)
     return (f'pet: {origin or "a page"} asked for {name}: '
@@ -1738,6 +1738,120 @@ def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver:
         api._move_qt = mover.trigger.emit
 
 
+
+# ── global push-to-talk hotkey (desktop pet only) ────────────────────────────────────────────────────────────────
+# The page owns the microphone and the PTT mode (window.amikaPtt("down"|"up")); the pet brings a global key chord
+# while its window is open. Windows: RegisterHotKey + GetAsyncKeyState (hold and release). Linux: pynput, if the
+# optional package is installed and the session reports key events (X11; Wayland usually does not). The chord is
+# read from AMIKA_PTT_HOTKEY (default ctrl+alt+space), e.g. "ctrl+shift+v" or "alt+b".
+_PTT_DEFAULT_HOTKEY = "ctrl+alt+space"
+_PTT_VK = {"space": 0x20, "v": 0x56, "b": 0x42, "m": 0x4D, "f": 0x46, "g": 0x47}
+
+
+def ptt_hotkey_spec(text=None):
+    """(modifiers, key) from a chord like 'ctrl+alt+space', or None when it cannot be used here."""
+    parts = [p.strip().lower() for p in str(text or os.getenv("AMIKA_PTT_HOTKEY") or _PTT_DEFAULT_HOTKEY).split("+") if p.strip()]
+    if not parts:
+        return None
+    key = parts[-1]
+    mods = set(parts[:-1])
+    if key not in _PTT_VK or not mods <= {"ctrl", "alt", "shift"} or not mods:
+        return None
+    return mods, key
+
+
+def _pet_ptt_js(window, state):
+    try:
+        window.evaluate_js(f'window.amikaPtt && window.amikaPtt("{state}")')
+    except Exception:
+        pass
+
+
+def _ptt_hotkey_loop_windows(window, stop_event, spec):
+    import ctypes.wintypes as wt
+    user32 = ctypes.windll.user32
+    mods, key = spec
+    flags = 0x4000  # MOD_NOREPEAT
+    flags |= 0x0002 if "ctrl" in mods else 0
+    flags |= 0x0001 if "alt" in mods else 0
+    flags |= 0x0004 if "shift" in mods else 0
+    vk = _PTT_VK[key]
+    hotkey_id = 0xA31A
+    if not user32.RegisterHotKey(None, hotkey_id, flags, vk):
+        print("pet: global PTT hotkey is already taken by another program", file=sys.stderr, flush=True)
+        return
+    message = wt.MSG()
+    down = False
+    try:
+        while not stop_event.is_set():
+            while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+                if message.message == 0x0312 and message.wParam == hotkey_id and not down:
+                    down = True
+                    _pet_ptt_js(window, "down")
+            if down and not (user32.GetAsyncKeyState(vk) & 0x8000):
+                down = False
+                _pet_ptt_js(window, "up")
+            time.sleep(0.015)
+    finally:
+        if down:
+            _pet_ptt_js(window, "up")
+        user32.UnregisterHotKey(None, hotkey_id)
+
+
+def _ptt_hotkey_loop_linux(window, stop_event, spec):
+    try:
+        from pynput import keyboard
+    except Exception:
+        print("pet: global PTT hotkey needs pynput on Linux (pip install pynput); the page's own hold key still works",
+              file=sys.stderr, flush=True)
+        return
+    mods, key = spec
+    wanted_mods = {getattr(keyboard.Key, m) for m in mods}
+    key_obj = keyboard.Key.space if key == "space" else keyboard.KeyCode.from_char(key)
+    held = set()
+    down = {"on": False}
+
+    def is_active():
+        return wanted_mods <= held
+
+    def on_press(k):
+        held.add(k)
+        if k == key_obj and is_active() and not down["on"]:
+            down["on"] = True
+            _pet_ptt_js(window, "down")
+
+    def on_release(k):
+        was = k in held
+        held.discard(k)
+        if down["on"] and (k == key_obj or not is_active()) and was:
+            down["on"] = False
+            _pet_ptt_js(window, "up")
+
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener.daemon = True
+    listener.start()
+    try:
+        while not stop_event.is_set():
+            time.sleep(0.05)
+    finally:
+        listener.stop()
+        if down["on"]:
+            _pet_ptt_js(window, "up")
+
+
+def start_ptt_hotkey(window, stop_event):
+    """Runs in the thread webview.start(func=...) starts; returns at once when no hotkey is usable."""
+    spec = ptt_hotkey_spec()
+    if spec is None:
+        print("pet: AMIKA_PTT_HOTKEY is not a usable chord (try ctrl+alt+space, ctrl+shift+v or alt+b)",
+              file=sys.stderr, flush=True)
+        return
+    if os.name == "nt":
+        _ptt_hotkey_loop_windows(window, stop_event, spec)
+    else:
+        _ptt_hotkey_loop_linux(window, stop_event, spec)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--url', help='the web UI address (default: http://localhost:<settings.json chat_port>)')
@@ -1869,6 +1983,7 @@ def main(argv=None) -> int:
             for said in (qt_platform(), compositor_warning()):  # before Qt starts: it reads the variables once
                 if said:
                     print(said, file=sys.stderr, flush=True)
+        start_kwargs.update(func=start_ptt_hotkey, args=(window, closing))
         webview.start(**start_kwargs)
     except Exception as error:
         print(f'Her desktop pet window could not open: {type(error).__name__}: {error}', file=sys.stderr)

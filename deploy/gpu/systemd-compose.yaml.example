@@ -1,0 +1,64 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/xflash96/systemd-compose/main/config-schema.json
+# GPU host(s): resource-intensive services exposed as LAN APIs. Enable only the services this host runs; different
+# GPU hosts may run different subsets (speech gateway is NOT here — it lives on the always-on host).
+# Copy to systemd-compose.yaml and .env.example to .env (gitignored), fill addresses/token/devices, then: sc up
+name: amika-gpu
+
+services:
+  # SenseVoice STT API (POST /asr, GET /health) — always-on gateway sends utterance-level PCM here.
+  stt:
+    command: ["${STT_PYTHON:?set STT_PYTHON in .env}", "-u", "speech/stt_api.py",
+              "--host", "${GPU_BIND_ADDR}", "--port", "8034", "--device", "${STT_DEVICE:-cuda:0}"]
+    working_dir: ../..
+    env_file: .env
+    restart: always
+    healthcheck:
+      test: ["${STT_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://${GPU_HEALTH_HOST:-localhost}:8034/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+  # GPT-SoVITS voice engine (vendor/tts-engine). No built-in auth: restrict 8031 by firewall to the always-on host.
+  tts:
+    command: ["${TTS_PYTHON}", "main.py", "--port", "8031", "--host", "${GPU_BIND_ADDR}", "--character", "MekaHime_Amika"]
+    working_dir: ../../vendor/tts-engine
+    env_file: .env
+    restart: always
+    healthcheck:
+      test: ["${TTS_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://${GPU_HEALTH_HOST:-localhost}:8031/ping', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 240s
+
+  # Local image-captioning VLM; listens on its token-guarded /ws/feed and the always-on gateway pushes frames to
+  # it over LAN (listen mode keeps the gateway loopback-only).
+  vision:
+    command: ["${VISION_PYTHON}", "-u", "vision/vlm_service.py", "--host", "${GPU_BIND_ADDR}", "--port", "8033",
+              "--model", "${VISION_MODEL:-qwen3-vl-2b}", "--device", "${VISION_DEVICE:-cuda}", "--max-dps", "1.0",
+              "--feed-mode", "listen"]
+    working_dir: ../..
+    env_file: .env
+    restart: always
+    healthcheck:
+      test: ["${VISION_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://${GPU_HEALTH_HOST:-localhost}:8033/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 900s
+
+  # BAAI/bge-m3 embedder used by the brain (AMIKA_EMBEDDING_URL -> this host:8032).
+  embedder:
+    command: ["${EMBED_PYTHON}", "-u", "brain/embed_server.py", "--host", "${GPU_BIND_ADDR}", "--port", "8032",
+              "--model", "BAAI/bge-m3", "--tag", "bge-m3-d768", "--dims", "768", "--dtype", "fp16",
+              "--device", "${EMBED_DEVICE:-cuda}"]
+    working_dir: ../..
+    env_file: .env
+    restart: always
+    healthcheck:
+      test: ["${EMBED_PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://${GPU_HEALTH_HOST:-localhost}:8032/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 600s

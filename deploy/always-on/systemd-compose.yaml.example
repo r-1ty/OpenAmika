@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/xflash96/systemd-compose/main/config-schema.json
+# Always-on host: speech gateway (UI, login + rate limits, VAD), brain, optional messengers, cloudflared.
+# Copy to systemd-compose.yaml and .env.example to .env (gitignored), fill the addresses/keys, then: sc up
+# Run order: loginctl enable-linger once, so the user units start at boot without a login session.
+name: amika-always-on
+
+services:
+  brain:
+    command: ["${PYTHON:?set PYTHON in .env}", "-u", "brain/webui.py"]
+    working_dir: ../..
+    env_file: .env
+    restart: always
+    healthcheck:
+      test: ["${PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8029/api/evo/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  gateway:
+    command: ["${PYTHON}", "-u", "speech/api.py"]
+    working_dir: ../..
+    env_file: .env
+    restart: always
+    depends_on:
+      brain: {condition: service_healthy}
+    healthcheck:
+      test: ["${PYTHON}", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8028/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # Discord / Telegram bots (optional; remove this service if unused).
+  messengers:
+    command: ["${PYTHON}", "-u", "messengers/service.py"]
+    working_dir: ../..
+    env_file: .env
+    restart: on-failure
+
+  # Cloudflare Tunnel: a plain pipe to the gateway on this host (127.0.0.1:8028). Login and rate limits live in the
+  # gateway. Put cloudflared.yml (gitignored, see cloudflared.yml.example) and the tunnel credentials on this host.
+  cloudflared:
+    command: [cloudflared, tunnel, --config, cloudflared.yml, run]
+    working_dir: .
+    restart: always
+    depends_on:
+      gateway: {condition: service_healthy}

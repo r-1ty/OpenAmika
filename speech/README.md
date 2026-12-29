@@ -57,19 +57,24 @@ carries the `Origin` of a page under another name; without a proxy in front of h
 | `sentence_splitter.py`, `tts_emotion.py`, `tts_pause.py`, `tts_sfx.py` | sentence splitting, emotion tags, pauses, sound-effect tags |
 | `voice_adapter.py` | maps her 69 emotion keys to old-style voice ids (see `docs/TTS.md`) |
 | `stt_carry.py` | carries a force-committed STT segment into the next turn |
+| `asr_engine.py`, `stt_api.py` | SenseVoice engine and the optional remote STT API (`POST /asr`, `GET /health`, port 8034) |
+| `remote_auth.py` | single-user login, signed session cookie and per-IP rate limits for non-local access (tunnel/LAN) |
 | `static/flow.html` | the interactive architecture map at `/flow` |
 
 ## Environment (set by launch.py from settings.json)
 
 | variable | default | |
 |---|---|---|
-| `YUMEHA_HOST` / `YUMEHA_PORT` | `127.0.0.1` / `53000` | bind address and port (`chat_port`) |
+| `YUMEHA_HOST` / `YUMEHA_PORT` | `127.0.0.1` / `8028` | bind address and port (`chat_port`) |
 | `YUMEHA_DEVICE` | `cuda:0` | STT device (`speech_device`); `cpu` works, slower |
 | `YUMEHA_MODEL` | `speech/models` | SenseVoiceSmall folder |
-| `HANE_URL` | `http://127.0.0.1:5202` | the brain |
-| `AMIKA_TTS_URL` / `AMIKA_TTS_CHARACTER` | `http://127.0.0.1:8002` / `MekaHime_Amika` | the voice server and voice id |
-| `AMIKA_VLM_URL` | empty (vision off) | the optional vision service |
-| `AMIKA_MESSENGERS_URL` | `http://127.0.0.1:5215` | the Discord/Telegram service (the launcher sets it from `messengers_port`) |
+| `HANE_URL` | `http://127.0.0.1:8029` | the brain |
+| `AMIKA_TTS_URL` / `AMIKA_TTS_CHARACTER` | `http://127.0.0.1:8031` / `MekaHime_Amika` | the voice server and voice id |
+| `AMIKA_VLM_URL` | empty (vision off) | the optional vision service (bracket IPv6 literals, e.g. `http://[fd00::20]:8033`) |
+| `AMIKA_STT_URL` | empty (local SenseVoice) | remote STT API (`speech/stt_api.py`) |
+| `AMIKA_SERVICE_TOKEN` | empty | shared token sent as `X-Amika-Service-Token` to/from GPU services |
+| `AMIKA_AUTH_PASSWORD_HASH` / `AMIKA_SESSION_SECRET` | empty (remote refused) | gateway login; see `python speech/remote_auth.py hash-password` |
+| `AMIKA_MESSENGERS_URL` | `http://127.0.0.1:8030` | the Discord/Telegram service (the launcher sets it from `messengers_port`) |
 | `OPENAMIKA_ALLOWED_HOSTS` | empty | more names to answer under, comma-separated: host names (`*.example.org`: every name under it) through a reverse proxy of your own on another port than `chat_port`, over http or https, or IP addresses at any port (above); not set by the launcher: set it in the window before `Start_OpenAmika.bat` |
 
 ## Endpoints
@@ -86,8 +91,9 @@ carries the `Origin` of a page under another name; without a proxy in front of h
   (`/ws/vlm_feed?sources=camera,screen`, as `vision/vlm_service.py` does); one that names no sources gets the
   camera's only. She sees through a source only while its frames arrive: a connected client that sends none
   shows her nothing. `/ws/vlm_feed` (the frames and her
-  spoken lines) opens only for a caller on this PC itself: a loopback caller, no forwarding header, a local `Host`.
-  That is the vision service, and her own pages opened on this PC pass it too; never a device over Tailscale.
+  spoken lines) opens for a caller on this PC itself: a loopback caller, no forwarding header, a local `Host`, or a
+  GPU service carrying `AMIKA_SERVICE_TOKEN`. A vision service on another host cannot reach the loopback-only
+  gateway; it runs `--feed-mode listen` and the gateway pushes the same messages to its token-guarded `/ws/feed`.
   Her eyes belong to the gateway, not to a tab or a session: what a tab shows her goes on while she is in her desktop
   window. One client per source: a newer one takes over and the one before is closed with code 4001; its last frames
   no longer count. `&by=<name>` (1 to 32 letters, digits, `_` or `-`) names the window that shows her something;
@@ -133,7 +139,7 @@ The gateway also exposes SenseVoiceSmall as a simple API (multipart/form-data):
 | `keys` | no | file names | comma-separated ids for the results |
 
 ```bash
-curl -X POST http://127.0.0.1:53000/api/v1/asr -F "files=@audio.wav" -F "lang=auto"
+curl -X POST http://127.0.0.1:8028/api/v1/asr -F "files=@audio.wav" -F "lang=auto"
 ```
 
 ```json

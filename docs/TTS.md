@@ -6,7 +6,7 @@ any Python 3.11 runs it) installs Amika's voice
 and her Live2D model from Hugging Face
 (personal-use license, 18+; the script shows it and asks you to accept it first) and the OpenAmika voice server
 (`vendor/tts-engine`, a MekaHime build of GPT-SoVITS, MIT), and `settings.example.json` already has the launcher
-start that server on port 8002. Without a voice server she still works in text: her replies appear as live
+start that server on port 8031. Without a voice server she still works in text: her replies appear as live
 subtitles and the Live2D avatar still acts them out, but her voice is an essential part, so the launcher's
 `TTS (voice)` row and the health light show it red with the command that installs it.
 
@@ -54,7 +54,7 @@ envs/brain/bin/python scripts/setup_tts.py             # Linux   (same flags)
   sources: a Python 3.11 venv with CUDA 12.8 torch, upstream GPT-SoVITS at a pinned commit with its pretrained
   models. Every download is pinned by size and SHA-256; a re-run verifies and skips what is already there, and
   `--verify` checks everything without downloading.
-- `settings.example.json` lists it under `services.tts`, so the launcher starts it on port 8002 with the rest and
+- `settings.example.json` lists it under `services.tts`, so the launcher starts it on port 8031 with the rest and
   waits for `GET /ping` (models plus four warm-up lines, about 20 s on a GPU). `tts_url` points at it and
   `tts_character` (`MekaHime_Amika`) names the voice.
 - It needs about 2.5 GB of VRAM; `--cpu` installs a CPU build for machines without an NVIDIA GPU (slower).

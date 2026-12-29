@@ -984,6 +984,31 @@
   let micActive = false, micStream = null, micCtx = null, micSrc = null, micNode = null;
   let micStarting = false, micRequest = 0;
   let micShown = false;   // the status was last painted with the microphone live (a silent stop leaves it showing)
+  // Microphone modes (toggle / push-to-talk / browser-side wake word), remembered per browser.
+  const MIC_PREFS_KEY = "amika.mic.v1";
+  const WAKE_SENSITIVITY = { low: { threshold: 0.7, frames: 3 }, normal: { threshold: 0.5, frames: 2 },
+                             high: { threshold: 0.35, frames: 1 } };
+  const micPrefs = (() => {
+    const prefs = { mode: "toggle", holdKey: "Space", keyEnabled: true, globalEnabled: true,
+                    wakeSensitivity: "normal", wakeModel: "hey_jarvis_v0.1.onnx" };
+    try {
+      const raw = JSON.parse(localStorage.getItem(MIC_PREFS_KEY) || "null");
+      if (raw && typeof raw === "object") {
+        if (["toggle", "ptt", "wake"].includes(raw.mode)) prefs.mode = raw.mode;
+        if (["Space", "KeyV", "KeyB"].includes(raw.holdKey)) prefs.holdKey = raw.holdKey;
+        if (typeof raw.keyEnabled === "boolean") prefs.keyEnabled = raw.keyEnabled;
+        if (typeof raw.globalEnabled === "boolean") prefs.globalEnabled = raw.globalEnabled;
+        if (raw.wakeSensitivity in WAKE_SENSITIVITY) prefs.wakeSensitivity = raw.wakeSensitivity;
+        if (typeof raw.wakeModel === "string" && raw.wakeModel) prefs.wakeModel = raw.wakeModel;
+      }
+    } catch (_) {}
+    return prefs;
+  })();
+  function saveMicPrefs() { try { localStorage.setItem(MIC_PREFS_KEY, JSON.stringify(micPrefs)); } catch (_) {} }
+  let pttHeld = false, pttDownSent = false;
+  let wakeActive = false, wakeArmed = false, wakeWorker = null, wakeWorkerReady = false, wakeError = "";
+  let wakePreroll = [], wakeTimer = 0;
+  const WAKE_PREROLL_FRAMES = 50;   // ~1.6 s of 32 ms frames, so "Hey Amika, ..." in one breath is not clipped
   let petAudioNames = null;
   // she is out in her desktop pet window (the "Desktop pet" button, below): this page rests until she is back
   let petOut = false;
@@ -1015,11 +1040,124 @@
   $("sayInput").addEventListener("input", syncSend);
   function setMicUI() {
     const btn = $("micBtn");
-    btn.setAttribute("aria-pressed", String(micActive));
-    btn.querySelector("use").setAttribute("href", PET || micActive ? "#i-mic" : "#i-mic-off");
-    btn.title = micActive ? "Mic on — tap to mute (M)" : "Mic off — tap to talk (M)";
+    const mode = micPrefs.mode;
+    btn.setAttribute("aria-pressed", String(mode === "ptt" ? pttHeld : micActive));
+    btn.querySelector("use").setAttribute("href", PET || micActive || pttHeld ? "#i-mic" : "#i-mic-off");
+    if (mode === "ptt") btn.title = pttHeld ? "Talking — release to send" : "Push to talk — hold the button or " + keyLabel(micPrefs.holdKey);
+    else if (mode === "wake") btn.title = !micActive ? "Wake word off — tap to arm" : wakeActive ? "Listening…" : wakeArmed ? "Armed — say the wake word" : "Tap to arm";
+    else btn.title = micActive ? "Mic on — tap to mute (M)" : "Mic off — tap to talk (M)";
     if (PET && petAudioNames) btn.title += " — " + (micStream?.getAudioTracks()[0]?.label || petAudioNames.mic || "System default");
   }
+  function keyLabel(code) { return code === "Space" ? "Space" : code === "KeyV" ? "V" : code === "KeyB" ? "B" : code; }
+  function updateMicModeUI() {
+    const mode = micPrefs.mode;
+    if ($("micModeSelect")) $("micModeSelect").value = mode;
+    if ($("pttFields")) $("pttFields").hidden = mode !== "ptt";
+    if ($("wakeFields")) $("wakeFields").hidden = mode !== "wake";
+    if ($("pttKeySelect")) $("pttKeySelect").value = micPrefs.holdKey;
+    if ($("pttKeyCheck")) $("pttKeyCheck").checked = micPrefs.keyEnabled;
+    if ($("pttGlobalCheck")) $("pttGlobalCheck").checked = micPrefs.globalEnabled;
+    if ($("wakeModelSelect")) $("wakeModelSelect").value = micPrefs.wakeModel;
+    if ($("wakeSensitivitySelect")) $("wakeSensitivitySelect").value = micPrefs.wakeSensitivity;
+    const hint = $("micModeHint");
+    if (hint) {
+      if (mode === "ptt") hint.textContent = "Hold the mic button, " +
+        (micPrefs.keyEnabled ? keyLabel(micPrefs.holdKey) + " while this page is focused, " : "") +
+        "or the desktop-pet hotkey to talk. No audio is sent while released.";
+      else if (mode === "wake") hint.textContent = !micActive
+        ? "Tap the mic to arm wake-word listening. Audio stays in this browser until the wake word fires."
+        : wakeError ? "Wake word unavailable: " + wakeError + " — run python scripts/setup_wakeword.py on the gateway host."
+        : wakeActive ? "Listening… speak now."
+        : wakeArmed ? (wakeWorkerReady ? "Armed — say the wake word." : "Loading wake-word model…") : "Tap the mic to arm.";
+      else hint.textContent = "Current behavior: tap the mic on to stream continuously and let VAD decide when you speak.";
+    }
+    setMicUI();
+  }
+  function onMicFrame(buffer) {
+    if (micPrefs.mode === "ptt") { if (pttHeld) wsSendPcm(buffer); return; }
+    if (micPrefs.mode === "wake") {
+      if (wakeActive) { wsSendPcm(buffer); return; }
+      if (wakeArmed) wakeFrame(buffer);
+      return;
+    }
+    wsSendPcm(buffer);
+  }
+  function wsSendPcm(buf) { if (ws && ws.readyState === 1) { try { ws.send(buf); } catch (_) {} } }
+  function wsSendJson(obj) { if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(obj)); } catch (_) {} } }
+  function wakeTune() { return WAKE_SENSITIVITY[micPrefs.wakeSensitivity] || WAKE_SENSITIVITY.normal; }
+  function wakeFrame(buffer) {
+    wakePreroll.push(buffer);
+    if (wakePreroll.length > WAKE_PREROLL_FRAMES) wakePreroll.shift();
+    if (wakeWorker && wakeWorkerReady) wakeWorker.postMessage({ type: "pcm", buffer });
+  }
+  function ensureWakeWorker() {
+    if (wakeWorker) return;
+    try { wakeWorker = new Worker("/ui/wake-worker.js", { type: "module" }); }
+    catch (error) { wakeError = String(error.message || error); wakeWorker = null; return; }
+    wakeWorker.onmessage = (ev) => {
+      const msg = ev.data || {};
+      if (msg.type === "ready") { wakeWorkerReady = true; wakeError = ""; updateMicModeUI(); }
+      else if (msg.type === "detected") { if (wakeArmed && !wakeActive) onWakeDetected(msg.score); }
+      else if (msg.type === "error") { wakeWorkerReady = false; wakeError = String(msg.message || "wake word unavailable"); updateMicModeUI(); }
+    };
+    wakeWorker.onerror = (ev) => {
+      wakeWorkerReady = false;
+      wakeError = String((ev && ev.message) || "wake-word worker failed");
+      updateMicModeUI();
+    };
+    const tune = wakeTune();
+    wakeWorker.postMessage({ type: "init", baseUrl: "/ui/vendor/wake/models/", model: micPrefs.wakeModel,
+      label: "wake", threshold: tune.threshold, frames: tune.frames, wasmPaths: "/ui/vendor/wake/ort/" });
+  }
+  function configureWakeWorker() {
+    const tune = wakeTune();
+    if (wakeWorker) wakeWorker.postMessage({ type: "config", threshold: tune.threshold, frames: tune.frames });
+  }
+  function armWake() {
+    if (micPrefs.mode !== "wake" || !micActive) return;
+    wakeArmed = true; wakeActive = false; wakePreroll = []; clearTimeout(wakeTimer); wakeTimer = 0;
+    ensureWakeWorker();
+    updateMicModeUI();
+  }
+  function disarmWake() {
+    wakeArmed = false; wakeActive = false; wakePreroll = []; clearTimeout(wakeTimer); wakeTimer = 0;
+  }
+  function onWakeDetected(score) {
+    if (!wakeArmed || wakeActive) return;
+    wakeActive = true; clearTimeout(wakeTimer);
+    if (wakeWorker) wakeWorker.postMessage({ type: "reset" });
+    wsSendJson({ type: "wake", state: "detected" });
+    for (const buf of wakePreroll) wsSendPcm(buf);
+    wakePreroll = [];
+    wakeTimer = setTimeout(() => { if (wakeActive) finishWakeTurn(); }, 9000);   // no speech after the wake word
+    setPowerUI("Listening", "wake word heard — listening");
+    updateMicModeUI();
+  }
+  function finishWakeTurn() {
+    clearTimeout(wakeTimer); wakeTimer = 0;
+    if (!wakeActive) return;
+    wakeActive = false; wakePreroll = [];
+    updateMicModeUI();
+    if (wsWanted && ws && ws.readyState === 1) setPowerUI("Online", "connected · " + (micActive ? "mic live" : "text & mic ready"));
+  }
+  function pttStart() {
+    if (micPrefs.mode !== "ptt" || pttHeld) return;
+    if (!ws || ws.readyState !== 1) return;
+    pttHeld = true;
+    if (!pttDownSent) { pttDownSent = true; wsSendJson({ type: "ptt", state: "down" }); }
+    if (!micActive && !micStarting) startMic();
+    updateMicModeUI();
+  }
+  function pttEnd() {
+    if (micPrefs.mode !== "ptt" || !pttHeld) return;
+    pttHeld = false;
+    if (pttDownSent) { pttDownSent = false; wsSendJson({ type: "ptt", state: "up" }); }
+    updateMicModeUI();
+  }
+  window.amikaPtt = (state) => {
+    if (micPrefs.mode !== "ptt" || !micPrefs.globalEnabled) return;
+    if (state === "down") pttStart(); else if (state === "up") pttEnd();
+  };
   // the mic button's ring follows your voice level
   let micMeterRaf = 0;
   function micMeter(analyser) {
@@ -1036,6 +1174,7 @@
     micMeterRaf = requestAnimationFrame(tick);
   }
   setPowerUI("Offline", "press power to connect");
+  updateMicModeUI();
 
   function wsURL() {
     // ?pet=1 tells the server that her desktop window holds the session (a browser tab then shows "on your desktop")
@@ -1179,9 +1318,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
       micNode = new AudioWorkletNode(micCtx, "pcm-pusher", {
         processorOptions: { sourceRate: micCtx.sampleRate, targetRate: TARGET_SR, frameSize: 512 },
       });
-      micNode.port.onmessage = (ev) => {
-        if (ws && ws.readyState === 1) { try { ws.send(ev.data); } catch (_) {} }
-      };
+      micNode.port.onmessage = (ev) => { onMicFrame(ev.data); };
       micSrc.connect(micNode);
       const silent = micCtx.createGain();
       silent.gain.value = 0;
@@ -1196,7 +1333,9 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     micActive = true;
     micStarting = false;
     try { const analyser = micCtx.createAnalyser(); analyser.fftSize = 1024; micSrc.connect(analyser); micMeter(analyser); } catch (_) {}
-    setPowerUI("Listening", "mic is live — just talk");
+    if (micPrefs.mode === "wake") armWake();
+    updateMicModeUI();
+    if (micPrefs.mode !== "wake") setPowerUI("Listening", micPrefs.mode === "ptt" ? "connected · hold to talk" : "mic is live — just talk");
   }
 
   function stopMic(silent) {
@@ -1207,6 +1346,8 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     if (micCtx) { try { micCtx.close(); } catch (_) {} micCtx = null; }
     if (micStream) { for (const track of micStream.getTracks()) track.stop(); micStream = null; }
     micActive = false;
+    disarmWake();
+    pttHeld = false; pttDownSent = false;
     if (!silent) setPowerUI(wsWanted ? "Online" : "Offline", wsWanted ? "mic off" : "press power to connect");
     setMicUI();
     $("sessionDot").classList.remove("live");
@@ -1277,9 +1418,60 @@ registerProcessor('pcm-pusher', PCMPusher);`;
   }
 
   $("micBtn").addEventListener("click", () => {
-    if (petBlocked()) return;
+    if (petBlocked() || micPrefs.mode === "ptt") return;
+    if (micPrefs.mode === "wake") {
+      if (micActive || micStarting) { stopMic(); disarmWake(); updateMicModeUI(); }
+      else { Promise.resolve(startMic()).then(() => { if (micActive) armWake(); }); }
+      return;
+    }
     if (micActive || micStarting) stopMic(); else startMic();
   });
+  $("micBtn").addEventListener("pointerdown", (e) => {
+    if (micPrefs.mode !== "ptt" || petBlocked()) return;
+    e.preventDefault();
+    try { $("micBtn").setPointerCapture(e.pointerId); } catch (_) {}
+    pttStart();
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    $("micBtn").addEventListener(type, () => { if (micPrefs.mode === "ptt") pttEnd(); });
+  }
+  function typingTarget(target) { return !!(target && target.closest && target.closest("input, select, textarea, [contenteditable]")); }
+  document.addEventListener("keydown", (e) => {
+    if (micPrefs.mode !== "ptt" || !micPrefs.keyEnabled || e.code !== micPrefs.holdKey || e.repeat ||
+        e.ctrlKey || e.metaKey || e.altKey || e.isComposing || typingTarget(e.target) ||
+        document.querySelector(".oa-wizard-backdrop")) return;
+    e.preventDefault();
+    pttStart();
+  });
+  document.addEventListener("keyup", (e) => {
+    if (micPrefs.mode === "ptt" && e.code === micPrefs.holdKey) pttEnd();
+  });
+  window.addEventListener("blur", () => { if (pttHeld) pttEnd(); });
+  function bindMicPref(id, key, read) {
+    const node = $(id);
+    if (!node) return;
+    node.addEventListener("change", () => {
+      micPrefs[key] = read ? read(node) : node.value;
+      saveMicPrefs();
+      if (key === "wakeModel") {
+        if (wakeWorker) { try { wakeWorker.terminate(); } catch (_) {} wakeWorker = null; }
+        wakeWorkerReady = false; wakeError = "";
+        if (micPrefs.mode === "wake" && micActive) armWake();
+      }
+      if (key === "wakeSensitivity") configureWakeWorker();
+      if (key === "mode") {
+        if (micPrefs.mode === "wake" && micActive) armWake();
+        else if (micPrefs.mode !== "wake") disarmWake();
+      }
+      updateMicModeUI();
+    });
+  }
+  bindMicPref("micModeSelect", "mode");
+  bindMicPref("pttKeySelect", "holdKey");
+  bindMicPref("pttKeyCheck", "keyEnabled", (n) => n.checked);
+  bindMicPref("pttGlobalCheck", "globalEnabled", (n) => n.checked);
+  bindMicPref("wakeModelSelect", "wakeModel");
+  bindMicPref("wakeSensitivitySelect", "wakeSensitivity");
 
   // IDs are private to a browser profile/origin. Transfer exact device names, then resolve this WebView's own IDs.
   // A pick that this browser cannot name now (not connected, or the names are hidden until a permission is given)
@@ -1691,8 +1883,11 @@ registerProcessor('pcm-pusher', PCMPusher);`;
   function handle(msg) {
     switch (msg.type) {
       case "ready":
+        if (msg.stt === false) toast("Speech recognition is unavailable right now; text chat still works.", true);
+        if (msg.tts === false && $("voiceOutToggle").checked) toast("Her voice service is unreachable right now; replies will appear as text.", true);
         break;
       case "speech_start":
+        if (micPrefs.mode === "wake" && wakeActive) { clearTimeout(wakeTimer); wakeTimer = setTimeout(() => { if (wakeActive) finishWakeTurn(); }, 15000); }
         // Barge-in (ported from the classic console): the server's gate confirmed the
         // user is really speaking and has already voided the turn + its TTS queue —
         // stop local playback NOW, with ack suppression for the killed chunk.
@@ -1704,6 +1899,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
         break;
       case "partial":
         $("hudHear").textContent = msg.text || "";
+        if (micPrefs.mode === "wake" && wakeActive) { clearTimeout(wakeTimer); wakeTimer = setTimeout(() => { if (wakeActive) finishWakeTurn(); }, 15000); }
         break;
       case "commit":
         if (msg.text) {
@@ -1780,6 +1976,10 @@ registerProcessor('pcm-pusher', PCMPusher);`;
         resetEmote();
         pollStatus();
         scheduleToolPoll(1500);                      // the clerk dispatches right after she finishes
+        if (micPrefs.mode === "wake" && wakeActive) {
+          clearTimeout(wakeTimer);
+          wakeTimer = setTimeout(() => finishWakeTurn(), 800);
+        }
         break;
       case "ai_error":
         resetEmote();
@@ -1801,6 +2001,15 @@ registerProcessor('pcm-pusher', PCMPusher);`;
         resetEmote();
         $("hudSay").textContent = "";
         break;
+      case "stt_error": {
+        const now = Date.now();
+        if (now - (window.__sttErrAt || 0) > 5000) {
+          window.__sttErrAt = now;
+          toast(msg.message || "Speech recognition is unavailable right now.", true);
+        }
+        if (micPrefs.mode === "wake" && wakeActive) finishWakeTurn();
+        break;
+      }
       case "tts_error":
         if (msg.surface_last) surfaceClosed();         // the surface's final sentence failed: nothing left to wait for
         toast("TTS: " + (msg.error || "error"), true);

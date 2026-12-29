@@ -104,8 +104,8 @@ def settings(folder):
         path = Path(folder) / str(dig(cfg, key))
         if not (path.is_symlink() or path.is_file()) or not os.access(path, os.X_OK):
             bad.append(f'{key}: {path} does not run')
-    ports = {'brain': cfg.get('brain_port'), 'chat': cfg.get('chat_port'), 'messengers': cfg.get('messengers_port', 5215),
-             'embedder': dig(cfg, 'embedder.port'), 'tts': urlsplit(str(cfg.get('tts_url') or '')).port or 8002}
+    ports = {'brain': cfg.get('brain_port'), 'chat': cfg.get('chat_port'), 'messengers': cfg.get('messengers_port', 8030),
+             'embedder': dig(cfg, 'embedder.port'), 'tts': urlsplit(str(cfg.get('tts_url') or '')).port or 8031}
     if bad:
         say('settings.json: ' + '; '.join(bad))
         return 1

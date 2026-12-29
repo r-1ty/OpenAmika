@@ -75,3 +75,8 @@ vendor/tts-engine/*
 !vendor/tts-engine/README.md
 !vendor/tts-engine/LICENSE
 !vendor/tts-engine/THIRD_PARTY_NOTICES.md
+
+# ── Personal disaggregated deployment (this fork) ────────────────────
+deploy/*/.env
+deploy/*/cloudflared.yml
+ui/vendor/wake/models/

@@ -1,5 +1,6 @@
 import os
 import re
+import ipaddress
 import time
 import asyncio
 import logging
@@ -13,7 +14,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional, Tuple
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 warnings.filterwarnings("ignore", message=".*ffmpeg.*")
 
@@ -28,8 +29,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, WebSocket, W
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
 from typing_extensions import Annotated
 
-from model import SenseVoiceSmall
-from funasr.utils.postprocess_utils import rich_transcription_postprocess
+from asr_engine import SenseVoiceEngine, float32_to_pcm16, language_tag
 from sentence_splitter import StreamingSplitter
 from hane_parser import SurfaceSpeechExtractor, DeepSpeechExtractor
 import stt_carry
@@ -41,6 +41,7 @@ import voice_adapter
 from avatar_cache import (AVATAR_MEDIA_TYPES, DROPPED_FILE_HEADERS, SFX_MEDIA_TYPES, FolderFiles, TypedFiles,
                           asset_response, model_response, plain_relative_path, versioned_reference)
 from local_guard import LocalGuard
+from remote_auth import RemoteAuth
 import pet_window
 
 from silero_vad import load_silero_vad
@@ -175,12 +176,19 @@ MODEL_DIR = os.getenv(
     os.path.join(os.path.dirname(__file__), "models"),
 )
 
-logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} ...")
-load_start = time.time()
-m, kwargs = SenseVoiceSmall.from_pretrained(model=MODEL_DIR, device=DEVICE)
-m.eval()
-load_elapsed = time.time() - load_start
-logger.info(f"Speech recognition model loaded in {load_elapsed:.2f}s")
+STT_URL = os.getenv("AMIKA_STT_URL", "").strip().rstrip("/")
+SERVICE_TOKEN = os.getenv("AMIKA_SERVICE_TOKEN", "").strip()
+TOKEN_HEADER = "X-Amika-Service-Token"
+
+_stt_engine = None
+if STT_URL:
+    logger.info(f"Using remote speech recognition service at {STT_URL}")
+else:
+    logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} ...")
+    load_start = time.time()
+    _stt_engine = SenseVoiceEngine(MODEL_DIR, DEVICE)
+    load_elapsed = time.time() - load_start
+    logger.info(f"Speech recognition model loaded in {load_elapsed:.2f}s")
 
 logger.info("Loading Silero VAD ...")
 _vad_load_start = time.time()
@@ -206,6 +214,8 @@ app = FastAPI(
 # Only this PC's own pages, the owner's devices over Tailscale Serve or a reverse proxy of the owner's, and programs
 # (no Origin) may use the gateway: a page from another site, or a site that points a name of its own at 127.0.0.1,
 # gets nothing (local_guard.py). No CORS headers: every page is served from here and calls back with relative URLs.
+# Login/rate limiting for remote access (tunnel/LAN); LocalGuard stays outermost. Direct local requests are untouched.
+app.add_middleware(RemoteAuth)
 app.add_middleware(LocalGuard)
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -218,6 +228,11 @@ UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 if UI_DIR.is_dir():
     # ui/fonts/*.woff2: Python 3.11 and Windows know no type for .woff2; without this the fonts go out as octet-stream
     mimetypes.add_type("font/woff2", ".woff2")
+    # wake-word worker modules and the ONNX runtime WebAssembly need real script/wasm MIME types on every Python
+    mimetypes.add_type("text/javascript", ".mjs")
+    mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("application/wasm", ".wasm")
+    mimetypes.add_type("application/octet-stream", ".onnx")
     # FolderFiles: a name Windows cannot hold answers 404, not 500 (avatar_cache.py)
     app.mount("/ui", FolderFiles(directory=str(UI_DIR)), name="ui")
 
@@ -335,6 +350,9 @@ async def health():
         "device": DEVICE,
         "cuda_available": torch.cuda.is_available(),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "stt": {"mode": "remote" if STT_URL else "local", "url": STT_URL or None,
+                "model_loaded": _stt_engine is not None},
+        "vision_configured": bool(VLM_URL),
     }
 
 
@@ -385,30 +403,37 @@ async def asr(
         key = keys.split(",")
 
     inference_start = time.time()
-    try:
-        res = m.inference(
-            data_in=audios,
-            language=lang,
-            use_itn=use_itn,
-            ban_emo_unk=False,
-            key=key,
-            fs=TARGET_FS,
-            **kwargs,
-        )
-    except Exception as e:
-        logger.error(f"Inference failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Speech recognition failed: {str(e)}")
+    if STT_URL:
+        result = []
+        try:
+            for label, audio_tensor in zip(key, audios):
+                clean, raw = await _asr_remote(audio_tensor.numpy())
+                result.append({"key": label, "text": clean, "raw_text": raw, "clean_text": clean})
+        except Exception as e:
+            logger.error(f"Inference failed: {e}")
+            raise HTTPException(status_code=502, detail=f"Speech recognition failed: {str(e)}")
+    else:
+        if _stt_engine is None:
+            raise HTTPException(status_code=503, detail="Speech recognition model is not loaded.")
+        try:
+            result = _stt_engine.transcribe_many(audios, language=lang, use_itn=use_itn, keys=key)
+        except Exception as e:
+            logger.error(f"Inference failed: {e}")
+            raise HTTPException(status_code=500, detail=f"Speech recognition failed: {str(e)}")
+        try:
+            from funasr.utils.postprocess_utils import rich_transcription_postprocess
+        except Exception:
+            rich_transcription_postprocess = lambda text: re.sub(regex, "", text, 0, re.MULTILINE).strip()
+        for it in result:
+            it["raw_text"] = it["text"]
+            it["clean_text"] = re.sub(regex, "", it["text"], 0, re.MULTILINE)
+            it["text"] = rich_transcription_postprocess(it["text"])
 
     inference_elapsed = time.time() - inference_start
     total_elapsed = time.time() - request_start
 
-    if len(res) == 0:
+    if len(result) == 0:
         return {"result": [], "meta": {"inference_time": inference_elapsed, "total_time": total_elapsed}}
-
-    for it in res[0]:
-        it["raw_text"] = it["text"]
-        it["clean_text"] = re.sub(regex, "", it["text"], 0, re.MULTILINE)
-        it["text"] = rich_transcription_postprocess(it["text"])
 
     logger.info(
         f"ASR completed: {len(files)} file(s), "
@@ -418,14 +443,13 @@ async def asr(
     )
 
     return {
-        "result": res[0],
+        "result": result,
         "meta": {
             "inference_time": round(inference_elapsed, 3),
             "total_time": round(total_elapsed, 3),
             "audio_duration": round(sum(audio_lengths), 2),
         },
     }
-
 
 # ============================================================
 # 对话状态机：接收前端流式 PCM，做 VAD + ASR + 推测/提交
@@ -475,37 +499,83 @@ def _is_trivial_utterance(text: str) -> bool:
     return (cjk + kana) <= 3
 
 
+def _service_headers() -> dict:
+    headers = {}
+    if SERVICE_TOKEN:
+        headers[TOKEN_HEADER] = SERVICE_TOKEN
+    return headers
+
+
 def _asr_sync(audio_np: np.ndarray) -> Tuple[str, str]:
-    """同步运行 SenseVoice 推理。返回 (clean_text, raw_text)。
-    raw_text 包含 <|HAPPY|><|zh|> 这样的 tags，供前端解析情感/语言/事件。
-    """
+    """Local SenseVoice inference (only available when AMIKA_STT_URL is unset).
+    Returns (clean_text, raw_text); raw_text keeps the <||zh|> style tags for callers that inspect them."""
+    if _stt_engine is None:
+        raise RuntimeError("Local speech recognition is not loaded (AMIKA_STT_URL is set).")
     if audio_np.size == 0:
         return "", ""
-    tensor = torch.from_numpy(audio_np)
-    res = m.inference(
-        data_in=[tensor],
-        language="auto",
-        use_itn=True,
-        ban_emo_unk=False,
-        key=["dlg"],
-        fs=TARGET_FS,
-        **kwargs,
-    )
-    if not res or not res[0]:
-        return "", ""
-    raw = res[0][0]["text"]
-    clean = re.sub(regex, "", raw, 0, re.MULTILINE).strip()
-    return clean, raw
+    return _stt_engine.transcribe(audio_np)
+
+
+async def _asr_remote(audio_np: np.ndarray) -> Tuple[str, str]:
+    """Utterance-level request to the remote STT service (stt_api.py)."""
+    body = float32_to_pcm16(audio_np)
+    headers = {**_service_headers(), "Content-Type": "application/octet-stream"}
+    timeout = aiohttp.ClientTimeout(total=30, connect=3)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.post(f"{STT_URL}/asr", data=body, headers=headers) as resp:
+                if resp.status != 200:
+                    detail = (await resp.text())[:200]
+                    raise RuntimeError(f"STT service HTTP {resp.status}: {detail}")
+                data = await resp.json(content_type=None)
+    except Exception as e:
+        logger.warning(f"[stt] remote ASR failed ({STT_URL}): {e}")
+        raise
+    return str(data.get("text") or ""), str(data.get("raw") or "")
 
 
 async def _asr_async(audio_np: np.ndarray) -> Tuple[str, str]:
+    if STT_URL:
+        return await _asr_remote(audio_np)
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _asr_sync, audio_np)
 
 
+async def _service_json(url: str, path: str, timeout_s: float = 2.0):
+    if not url:
+        return None
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_s, connect=min(1.5, timeout_s))
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            token = globals().get("SERVICE_TOKEN", "")
+            request = (client.get(url.rstrip("/") + path, headers={globals().get("TOKEN_HEADER", "X-Amika-Service-Token"): token})
+                       if token else client.get(url.rstrip("/") + path))
+            async with request as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.json(content_type=None)
+    except Exception:
+        return None
+
+
+async def _stt_available() -> bool:
+    if not STT_URL:
+        return _stt_engine is not None
+    data = await _service_json(STT_URL, "/health", 1.5)
+    return bool(isinstance(data, dict) and data.get("status") == "ok")
+
+
+async def _vision_available():
+    """True/False for a configured VLM; None when no VLM is configured."""
+    if not VLM_URL:
+        return None
+    data = await _service_json(VLM_URL, "/api/health", 1.5)
+    return bool(isinstance(data, dict) and data.get("ok"))
+
+
 # ---------------------------- Hane（AI Core）对接 ---------------------------- #
 
-HANE_URL = os.getenv("HANE_URL", "http://127.0.0.1:5202")   # clone brain port (Build F control is 5201)
+HANE_URL = os.getenv("HANE_URL", "http://127.0.0.1:8029")   # brain port
 _dialog_sessions = set()
 # Shared admission gate for memory wipe, model changes, and meter reset.
 # Kept under the existing name so every input path uses the same gate. Only
@@ -857,6 +927,62 @@ async def build_f_compat_detect(request: Request):
 @app.post("/api/build_f/compat/use")
 async def build_f_compat_use(request: Request):
     return await _build_f_control(request, "/api/build_f/compat/use", "compat-use", ("ok", "selections", "transport", "in_use"))
+
+
+@app.get("/api/build_f/providers")
+async def build_f_providers():
+    """Named OpenAI-compatible providers (config/providers.json on the brain); keys are never in the reply."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as client:
+            async with client.get(HANE_URL.rstrip("/") + "/api/build_f/providers", allow_redirects=False) as response:
+                if response.status != 200:
+                    raise HTTPException(status_code=503, detail="Provider status is unavailable.")
+                payload = await response.json()
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise ValueError("Unexpected provider status")
+        return {"ok": True, "providers": payload.get("providers") or []}
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        raise HTTPException(status_code=503, detail="Provider status is unavailable (is the brain running?).") from None
+
+
+@app.post("/api/build_f/providers/detect")
+async def build_f_providers_detect(request: Request):
+    """Add or update a named provider, probe its models and store its key on the brain."""
+    return await _build_f_control(request, "/api/build_f/providers/detect", "providers-detect",
+                                  ("ok", "providers", "provider", "reachable", "error", "code", "busy"),
+                                  check_busy=False, timeout=60)
+
+
+@app.post("/api/build_f/providers/delete")
+async def build_f_providers_delete(request: Request):
+    return await _build_f_control(request, "/api/build_f/providers/delete", "providers-delete",
+                                  ("ok", "providers", "error"), check_busy=False)
+
+
+@app.post("/api/build_f/providers/use")
+async def build_f_providers_use(request: Request):
+    return await _build_f_control(request, "/api/build_f/providers/use", "providers-use",
+                                  ("ok", "selections", "transport", "providers", "error", "code", "busy"))
+
+
+@app.get("/api/build_f/tokens")
+async def build_f_tokens():
+    """Token usage totals and per-model breakdown (the provider gateways' reported tokens)."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as client:
+            async with client.get(HANE_URL.rstrip("/") + "/api/build_f/tokens", allow_redirects=False) as response:
+                if response.status != 200:
+                    raise HTTPException(status_code=503, detail="Token usage is unavailable.")
+                payload = await response.json()
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise ValueError("Unexpected token usage")
+        return payload
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        raise HTTPException(status_code=503, detail="Token usage is unavailable (is the brain running?).") from None
 
 
 @app.post("/api/build_f/preset")
@@ -1297,7 +1423,7 @@ async def preflight_report():
         return {"at": None, "checks": [], "summary": {}}
 
 
-MESSENGERS_URL = os.getenv("AMIKA_MESSENGERS_URL", "http://127.0.0.1:5215")
+MESSENGERS_URL = os.getenv("AMIKA_MESSENGERS_URL", "http://127.0.0.1:8030")
 # the messengers status the Setup page's "Text her" card reads (a save's answer adds "saved"); a new top-level field
 # of messengers/service.py's status reaches the page only once it is named here
 _MESSENGER_FIELDS = ("ok", "sfx_emoji", "limits", "discord", "telegram", "last_chat", "live", "brain", "light",
@@ -1692,7 +1818,7 @@ class HaneClient:
 
 # ---------------------------- TTS 对接 ---------------------------- #
 
-TTS_URL = os.getenv("AMIKA_TTS_URL", "http://127.0.0.1:8002")
+TTS_URL = os.getenv("AMIKA_TTS_URL", "http://127.0.0.1:8031")
 # Shipping policy: V1 (old-vocabulary) voices only — the voice adapter is on by default
 # and swaps character_id per request, so this value is the adapter-OFF fallback.
 TTS_CHARACTER_ID = os.getenv("AMIKA_TTS_CHARACTER", "MekaHime_Amika")
@@ -2230,6 +2356,35 @@ async def stage_background_upload(request: Request, file: UploadFile = File(...)
 # so either window can show that the other one's is on, and POST /api/vision/stop switches it off wherever it is on.
 
 VLM_URL = os.getenv("AMIKA_VLM_URL", "").rstrip("/")   # empty = vision disabled
+
+
+def _local_service_url(url: str) -> bool:
+    """True when a service URL points at this PC (the vision service then dials our /ws/vlm_feed)."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return True
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def _vlm_feed_ws_url(url: str) -> str:
+    """The gateway's push-feed URL for a remote vision service (bracketed IPv6 literals stay bracketed in netloc)."""
+    if not url or _local_service_url(url):
+        return ""
+    parts = urlsplit(url)
+    return ("wss://" if parts.scheme == "https" else "ws://") + parts.netloc + "/ws/feed"
+
+
+# A vision service on another host cannot reach our loopback-only gateway, so the gateway pushes the feed to the
+# vision service's token-guarded /ws/feed instead (same messages, just the other way round).
+VLM_FEED_PUSH = bool(VLM_URL) and not _local_service_url(VLM_URL)
+VLM_FEED_WS = _vlm_feed_ws_url(VLM_URL)
 VISION_EXPIRE_SEC = 3.0
 VISION_STALE_GRACE_SEC = 2.5       # after a source's pictures start: how long the service's old description is held back
 VISION_FRAMES_EXPIRE_SEC = 6.0     # without a picture of a source for this long she no longer sees through it
@@ -2329,6 +2484,7 @@ _vision_her_line: str = ""
 _vision_lang: str = "CHINESE"
 _vlm_subscribers: list = []            # [(WebSocket, asyncio.Queue, the sources whose frames it takes)]
 _vision_poll_task = None
+_vlm_push_task = None
 
 _VLM_PROMPT_TEMPLATES = {
     "ENGLISH": ('You are on a video call with someone. Describe what you see in two '
@@ -2551,7 +2707,11 @@ async def _vision_poll_loop():
             async with aiohttp.ClientSession(timeout=timeout) as client:
                 while True:
                     try:
-                        async with client.get(f"{VLM_URL}/api/latest") as resp:
+                        token = globals().get("SERVICE_TOKEN", "")
+                        request = (client.get(f"{VLM_URL}/api/latest",
+                                              headers={globals().get("TOKEN_HEADER", "X-Amika-Service-Token"): token})
+                                   if token else client.get(f"{VLM_URL}/api/latest"))
+                        async with request as resp:
                             data = await resp.json()
                         if data.get("ok"):
                             # "description" is the camera's; a shared screen's comes under its own name
@@ -2570,6 +2730,56 @@ def _ensure_vision_poller():
     global _vision_poll_task
     if VLM_URL and (_vision_poll_task is None or _vision_poll_task.done()):
         _vision_poll_task = asyncio.get_event_loop().create_task(_vision_poll_loop())
+    if globals().get("VLM_FEED_PUSH"):
+        ensure_push = globals().get("_ensure_vlm_push")
+        if ensure_push:
+            ensure_push()
+
+
+async def _vlm_push_loop():
+    """Push frames and prompts to a remote vision service (listen mode). It registers like any other feed
+    subscriber, so ws_camera/_vision_broadcast_prompt deliver to its queue; a dropped connection reconnects."""
+    url = VLM_FEED_WS
+    headers = {}
+    token = globals().get("SERVICE_TOKEN", "")
+    if token:
+        headers[globals().get("TOKEN_HEADER", "X-Amika-Service-Token")] = token
+    while True:
+        q: asyncio.Queue = asyncio.Queue(maxsize=3)
+        entry = (None, q, frozenset(VISION_SOURCES))
+        _vlm_subscribers.append(entry)
+        try:
+            timeout = aiohttp.ClientTimeout(total=None, connect=3, sock_connect=3)
+            async with aiohttp.ClientSession(timeout=timeout) as client:
+                async with client.ws_connect(url, headers=headers, heartbeat=10) as ws:
+                    logger.info(f"[vision] pushing frames to {url}")
+                    _vision_queue_put(q, _vision_prompt_message())
+                    while True:
+                        try:
+                            item = await asyncio.wait_for(q.get(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            item = _vision_prompt_message()
+                        if isinstance(item, str):
+                            await ws.send_str(item)
+                        elif isinstance(item, tuple):
+                            await ws.send_str(item[0])
+                            await ws.send_bytes(item[1])
+                        else:
+                            await ws.send_bytes(item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug(f"[vision] remote feed push failed: {error}")
+        finally:
+            if entry in _vlm_subscribers:
+                _vlm_subscribers.remove(entry)
+        await asyncio.sleep(2.0)
+
+
+def _ensure_vlm_push():
+    global _vlm_push_task
+    if VLM_FEED_PUSH and (_vlm_push_task is None or _vlm_push_task.done()):
+        _vlm_push_task = asyncio.get_event_loop().create_task(_vlm_push_loop())
 
 
 @app.websocket("/ws/camera")
@@ -2620,13 +2830,21 @@ async def ws_camera(ws: WebSocket):
 @app.websocket("/ws/vlm_feed")
 async def ws_vlm_feed(ws: WebSocket):
     """VLM subscribers: receive camera frames + prompt_update messages (TravelProp contract). They carry the camera's
-    pictures and every sentence she speaks, and the one subscriber is the vision service on this PC: the socket opens
-    only for a caller on this PC itself (pet_window.is_local), never over Tailscale, a tunnel or another name.
-    A frame of a shared screen, and the first frame of a source that just came on, comes with its name right before
-    it (_vision_frame_name). A screen's frames go only to a subscriber that asked for them (?sources=camera,screen)."""
+    pictures and every sentence she speaks. The socket opens for a caller on this PC itself (pet_window.is_local) and
+    for a GPU service presenting the shared service token; since the gateway is loopback-only on its host, a vision
+    service on another host instead listens on /ws/feed and the gateway pushes to it (_vlm_push_loop). A frame of a
+    shared screen, and the first frame of a source that just came on, comes with its name right before it
+    (_vision_frame_name). A screen's frames go only to a subscriber that asked for them (?sources=camera,screen)."""
     if not pet_window.is_local(getattr(ws.client, "host", None), ws.headers):
-        await ws.close(code=1008)                        # before accept: the handshake is refused (HTTP 403)
-        return
+        service_token = globals().get("SERVICE_TOKEN", "")
+        token_ok = False
+        if service_token:
+            import hmac as _hmac
+            got = ws.headers.get("x-amika-service-token", "")
+            token_ok = _hmac.compare_digest(got.encode("utf-8"), service_token.encode("utf-8"))
+        if not token_ok:
+            await ws.close(code=1008)                    # before accept: the handshake is refused (HTTP 403)
+            return
     await ws.accept()
     _ensure_vision_poller()
     q: asyncio.Queue = asyncio.Queue(maxsize=3)
@@ -2685,7 +2903,11 @@ async def vision_status(brief: bool = False):
     if VLM_URL and not brief:
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
-                async with client.get(f"{VLM_URL}/api/health") as resp:
+                token = globals().get("SERVICE_TOKEN", "")
+                request = (client.get(f"{VLM_URL}/api/health",
+                                      headers={globals().get("TOKEN_HEADER", "X-Amika-Service-Token"): token})
+                           if token else client.get(f"{VLM_URL}/api/health"))
+                async with request as resp:
                     service = await resp.json()
         except Exception:
             service = None
@@ -3320,6 +3542,8 @@ class DialogSession:
         self._last_partial_raw = ""
         self._asr_seq = 0
         self._active_asr_seq = 0
+        self._stt_error_at = 0.0
+        self._ptt_held = False
         self._pending_partial: Optional[asyncio.Task] = None
         # IDLE 时的滚动缓冲：开口那一刻把它塞到 speech_frames 前面
         pad_frames = max(1, int(self.PRE_SPEECH_PAD_MS / self.FRAME_MS))
@@ -3638,7 +3862,7 @@ class DialogSession:
                 # ASR 能拿到完整上下文；当前 utterance 一直延伸，直到长停顿才 commit。
                 self._speech_frames.append(frame)
                 self._silence_frames += 1
-                if self._silence_frames >= self.long_pause_frames:
+                if self._silence_frames >= self.long_pause_frames and not getattr(self, "_ptt_held", False):
                     online = self._ai_pipeline_online
                     await self._do_commit()
                     if online:
@@ -3693,7 +3917,14 @@ class DialogSession:
         self._active_asr_seq = seq
         audio = np.concatenate(self._speech_frames)
         t0 = time.time()
-        text, raw = await _asr_async(audio)
+        try:
+            text, raw = await _asr_async(audio)
+        except Exception as e:
+            logger.warning(f"[dlg {self._peer}] partial ASR failed: {e}")
+            if seq == self._active_asr_seq and time.monotonic() - getattr(self, "_stt_error_at", 0.0) >= 5.0:
+                self._stt_error_at = time.monotonic()
+                await self._send({"type": "stt_error", "message": "Speech recognition is unavailable right now."})
+            return
         dt = time.time() - t0
         asr_done_ms = _now_ms()
         if seq != self._active_asr_seq:
@@ -3814,7 +4045,14 @@ class DialogSession:
         if not text:
             audio = np.concatenate(self._speech_frames)
             t0 = time.time()
-            text, raw = await _asr_async(audio)
+            try:
+                text, raw = await _asr_async(audio)
+            except Exception as e:
+                logger.warning(f"[dlg {self._peer}] commit ASR failed: {e}")
+                if time.monotonic() - getattr(self, "_stt_error_at", 0.0) >= 5.0:
+                    self._stt_error_at = time.monotonic()
+                    await self._send({"type": "stt_error", "message": "Speech recognition is unavailable right now."})
+                text, raw = "", ""
             dt = time.time() - t0
             fresh_transcript_ms = _now_ms()
             logger.info(f"[dlg {self._peer}] commit (fresh ASR {dt:.2f}s): {text!r}")
@@ -4876,8 +5114,42 @@ class DialogSession:
         """外部请求停止：如果还有积累的语音，当作 commit。Only an utterance still in progress (SPEAKING / SHORT_PAUSE)
         is committed: after its commit (POST_COMMIT) its audio stays until her protect, and committing it again on a
         stop made her answer twice (2026-11-09, item 15)."""
+        self._ptt_held = False
         if self._speech_frames and self._state in ("SPEAKING", "SHORT_PAUSE"):
             await self._do_commit(cut_ms=_now_ms() if self._state == "SPEAKING" else None)
+        self._reset_utterance()
+
+    async def ptt_down(self):
+        """Push-to-talk pressed: start a fresh utterance and hold off VAD auto-commit until ptt_up.
+        A press during an unfinished utterance discards it (a new press is a new utterance). While she is
+        speaking, the first speech frames still go through the normal barge-in gate."""
+        if self._state != "IDLE":
+            self._reset_utterance()
+        self._ptt_held = True
+
+    async def ptt_up(self):
+        """Push-to-talk released: commit the held utterance at once instead of waiting for a VAD long pause.
+        No-op when nothing was said or when the utterance was already committed by the length cap / Stop."""
+        was_held = getattr(self, "_ptt_held", False)
+        self._ptt_held = False
+        if not was_held:
+            return
+        if self._speech_frames and self._state in ("SPEAKING", "SHORT_PAUSE"):
+            if self._state == "SPEAKING":
+                # no completed partial covers the audio after the last pause: run fresh ASR over every frame
+                self._last_partial = ""
+                self._last_partial_raw = ""
+            await self._do_commit(cut_ms=_now_ms() if self._state == "SPEAKING" else None)
+            if self._ai_pipeline_online:
+                self._state = "POST_COMMIT"
+            else:
+                self._reset_utterance()
+
+    async def wake_detected(self):
+        """Browser-side wake word fired: start a clean new utterance (the client sends the pre-roll and the audio that
+        follows). Waiting for a wake word sends nothing to the server, so this only clears any stale state."""
+        self._ptt_held = False
+        self._leftover.clear()
         self._reset_utterance()
 
     async def stop_her(self):
@@ -5085,11 +5357,15 @@ async def ws_dialog(ws: WebSocket):
         session._wipe_retired = False
         _dialog_sessions.add(session)
         await asyncio.gather(session.hane.connect(), session.tts.connect())
+        stt_probe, vision_probe = globals().get("_stt_available"), globals().get("_vision_available")
+        stt_ok = bool(await stt_probe()) if stt_probe else False
+        vision_ok = await vision_probe() if vision_probe else None
         session._connecting = False
         await ws.send_json({"type": "ready", "sample_rate": DialogSession.SAMPLE_RATE,
                             "frame_samples": DialogSession.FRAME_SAMPLES,
                             "format": "pcm_s16le_mono", "brain": session.hane._connected,
-                            "tts": session.tts._connected})
+                            "tts": session.tts._connected, "stt": stt_ok,
+                            "vision": bool(vision_ok) if vision_ok is not None else bool(globals().get("VLM_URL", ""))})
         # TELEMETRY_SPEC §1.2: re-send the stored round timelines to a reconnected browser
         resend = getattr(session, "_tl_resend_all", None)
         if resend is not None:
@@ -5132,6 +5408,15 @@ async def ws_dialog(ws: WebSocket):
                     session.voice_output = bool(data.get("voice_output", True))
                 elif kind == "reset":
                     session._reset_utterance()
+                elif kind == "ptt":
+                    state = data.get("state")
+                    if state == "down":
+                        await session.ptt_down()
+                    elif state == "up":
+                        await session.ptt_up()
+                elif kind == "wake":
+                    if data.get("state") == "detected":
+                        await session.wake_detected()
                 elif kind == "stop":
                     await session.force_stop()
                 elif kind == "tts_playing":
@@ -5257,7 +5542,7 @@ async def pet_open(request: Request):
                 return {"ok": False, "code": "failed", "reason": closed.get("reason") or "Her window did not close."}
             await _pet_session_gone(4)
         # her own address from the launcher, never the request's Host header
-        base = os.getenv("AMIKA_CHAT_URL") or f"http://localhost:{os.getenv('YUMEHA_PORT', '53000')}"
+        base = os.getenv("AMIKA_CHAT_URL") or f"http://localhost:{os.getenv('YUMEHA_PORT', '8028')}"
         options = {"power": power, "mic": mic}
         if voice_output is not None:
             options["voice_output"] = voice_output
@@ -5315,6 +5600,6 @@ if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("YUMEHA_HOST", "127.0.0.1")
-    port = int(os.getenv("YUMEHA_PORT", "53000"))   # clone speech port (Build F control is 52000)
+    port = int(os.getenv("YUMEHA_PORT", "8028"))
     logger.info(f"Starting server on {host}:{port}")
     uvicorn.run(app, host=host, port=port)

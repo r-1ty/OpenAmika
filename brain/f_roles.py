@@ -36,6 +36,7 @@ from f_openrouter import (ALIBABA, AlibabaClient, OpenRouterClient, alibaba_base
 from f_ollama import OLLAMA, THINKING_ROLES, OllamaClient, load_ollama_config, ollama_role_config
 from f_compat import (COMPAT, CompatClient, compat_role_config, is_local, ledger_name, load_compat_config,
                       saved_key)
+from f_providers import ledger_model, load_providers, provider_role_config, saved_key_provider
 
 ROLES = ("surface", "deep", "reflection", "memory_write")
 NATIVE_KEYS = {"surface": "grok-4.3-fast", "deep": "claude-5-sonnet",
@@ -56,7 +57,7 @@ MODEL_LIST_ROUTE = "get_models"
 def _ledger_model(config):
     """The name the usage ledger books this role's model under: the model's own, except on an OpenAI-compatible
     server, which may list a name the ledger refuses (f_compat.ledger_name)."""
-    return ledger_name(config["model_id"]) if config.get("transport") == COMPAT else config["model_id"]
+    return ledger_model(config) if config.get("transport") == COMPAT else config["model_id"]
 
 
 class ModelSelectionBusy(RuntimeError):
@@ -82,6 +83,7 @@ class RoleManager:
         # The local server's detected models (config/ollama.json; empty until the Setup page detects them).
         self.ollama = load_ollama_config(self.root)
         self.compat = load_compat_config(self.root)
+        self.providers = load_providers(self.root)      # named OpenAI-compatible providers (f_providers.py)
         self.lock = threading.RLock()
         self.options = {}
         self.native_extract = memory.extract_fn
@@ -210,6 +212,30 @@ class RoleManager:
                     self.options[role][key] = self._option(role, key, row)
                 except ValueError:
                     continue        # a model that cannot serve this role is simply not offered
+        for provider in self.providers:
+            for role in ROLES:
+                for model in provider.get("models") or []:
+                    key = f"{role}:compat:{provider['id']}:{model['name']}"
+                    if key in self.options[role]:
+                        continue
+                    base = model.get("base_url") or provider["base_url"]
+                    local = is_local(base)
+                    row = {"key": key, "name": f"{model['name']} ({provider.get('name') or provider['id']})",
+                           "provider": COMPAT, "provider_id": provider["id"], "model_id": model["name"],
+                           "description": f"Runs on {base} (Setup -> Brain -> Other providers). "
+                                          + ("Local: nothing is charged." if local else
+                                             "Token usage is recorded; cost is not tracked.")}
+                    try:
+                        self.options[role][key] = self._option(role, key, row)
+                    except ValueError:
+                        continue        # a model that cannot serve this role is simply not offered
+
+    def compat_for(self, config):
+        """The compat provider record a role config belongs to (the legacy slot or a named provider)."""
+        pid = config.get("provider_id") if isinstance(config, dict) else None
+        if pid:
+            return next((p for p in self.providers if p["id"] == pid), self.compat)
+        return self.compat
 
     def reload_ollama(self):
         """Re-read config/ollama.json (after a detect) and swap the Ollama options; a selected model that
@@ -222,6 +248,7 @@ class RoleManager:
         """The same for config/openai_compat.json."""
         def load():
             self.compat = load_compat_config(self.root)
+            self.providers = load_providers(self.root)
         return self._reload_generated(COMPAT, load, self._compat_options)
 
     def _reload_generated(self, transport, load, generate):
@@ -253,6 +280,12 @@ class RoleManager:
 
     def _config(self, role, transport, row):
         if transport == COMPAT:
+            pid = row.get("provider_id")
+            if pid:
+                provider = next((p for p in self.providers if p["id"] == pid), None)
+                if provider is None:
+                    raise ValueError("That model provider is no longer configured")
+                return provider_role_config(provider, row.get("model_id"), role, max_tokens=row.get("max_tokens"))
             return compat_role_config(self.compat, row.get("model_id"), role, max_tokens=row.get("max_tokens"))
         if transport == OLLAMA:
             return ollama_role_config(self.ollama, row.get("model_id"), role,
@@ -563,11 +596,21 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
         if observer:
             observer(event)
 
-    def client(config=None):
+    def client(config=None, conversation_id=None):
         if config is not None and config.get("transport") == COMPAT:
             # The key is judged for this request's own address: an entry may name another server.
+            pid = config.get("provider_id")
+            if pid:
+                provider = next((p for p in manager.providers if p["id"] == pid), None)
+                if provider is None:
+                    raise RuntimeError("That model provider is no longer configured")
+                return CompatClient(g["http_requests"], before, after, base_url=config["base_url"],
+                                    api_key=saved_key_provider(provider, config["base_url"]), event_sink=event_sink,
+                                    provider_id=pid, provider_name=config.get("provider_name"),
+                                    options=config.get("provider_options"), conversation_id=conversation_id)
             return CompatClient(g["http_requests"], before, after, base_url=config["base_url"],
-                                api_key=saved_key(manager.compat, config["base_url"]), event_sink=event_sink)
+                                api_key=saved_key(manager.compat, config["base_url"]), event_sink=event_sink,
+                                conversation_id=conversation_id)
         if config is not None and config.get("transport") == OLLAMA:
             return OllamaClient(g["http_requests"], before, after, base_url=config["base_url"], event_sink=event_sink)
         if config is not None and config.get("transport") == ALIBABA:
@@ -612,9 +655,11 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
             else:
                 return False
             return bool(parsed and parsed[0].get("speech", "").strip())
-        return client(chosen).stream(chosen, g["_openai_messages"](parts, no_think=False, split_system=False),
-                                     metadata=metadata(phase, parts), cancel=getattr(local, "cancel", None),
-                                     speech_probe=speech_probe)
+        conversation = parts.get("conv_id") or parts.get("_f_turn_id") or getattr(local, "turn_id", "") or None
+        return client(chosen, conversation_id=conversation).stream(
+            chosen, g["_openai_messages"](parts, no_think=False, split_system=False),
+            metadata=metadata(phase, parts), cancel=getattr(local, "cancel", None),
+            speech_probe=speech_probe)
     g["_pick_stream"] = pick
 
     def extract(events, chunk_id):
@@ -627,7 +672,8 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
         messages = [{"role": "system", "content": f_extract.writer_prompt(f_extract.PERSONA_NAME, rows)},
                     {"role": "user", "content": json.dumps(rows, ensure_ascii=False, separators=(",", ":"))}]
         with scope("memory_write", getattr(local, "turn_id", "")):
-            result = client(choice["config"]).complete(choice["config"], messages, metadata=metadata("memory_write"))
+            result = client(choice["config"], conversation_id=metadata("memory_write").get("turn_id") or chunk_id).complete(
+                choice["config"], messages, metadata=metadata("memory_write"))
         facts, rejected = parse_isolated_facts(result["text"], chunk)
         f_extract.attribute_guest_facts(facts, rows)
         if rejected:
@@ -684,8 +730,9 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
         if "config" not in choice:
             raise RuntimeError(f"role {role!r} is on a native provider; this call needs a model on OpenRouter, "
                                "Alibaba, Ollama or an OpenAI-compatible server")
-        cfg = choice["config"] if max_tokens is None else short_answer(choice["config"], max_tokens, manager.compat)
-        caller = client(cfg)
+        cfg = choice["config"] if max_tokens is None else short_answer(
+            choice["config"], max_tokens, manager.compat_for(choice["config"]))
+        caller = client(cfg, conversation_id=turn_id or metadata(phase or role).get("turn_id") or None)
         if timeout is not None:
             caller.timeout = timeout
         with scope(phase or role, turn_id or getattr(local, "turn_id", "")):

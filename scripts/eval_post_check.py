@@ -6,11 +6,11 @@ paths):
         [--runs 2] [--timeout 2] [--gap 0.3] [--cases tests\fixtures\post_check_cases.json]
         [--caution 0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.95,0.99,1]
     envs\speech\Scripts\python.exe scripts\eval_post_check.py --advisor brain [--model surface:ollama:gemma3:4b]
-        [--url http://127.0.0.1:5202] [--timeout 8] [...]
+        [--url http://127.0.0.1:8029] [--timeout 8] [...]
 
 --advisor decide (the default) asks a decision server at --url, through the same ask_post the service uses.
 --advisor brain asks her own model through her running brain (POST /api/build_f/advise; --url is the brain's
-address, $HANE_URL or http://127.0.0.1:5202 when not given), the model her quick role runs on or the surface
+address, $HANE_URL or http://127.0.0.1:8029 when not given), the model her quick role runs on or the surface
 option --model names; each question is one small call booked in her usage ledger, and it counts toward the
 brain's advise_per_hour (600 by default in config/build_f.json: two runs of the 79 cases fit). The service asks
 her brain once more about a piece without an answer; this script does not, so that what is measured is one

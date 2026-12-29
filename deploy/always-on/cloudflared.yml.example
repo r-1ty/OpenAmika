@@ -1,0 +1,12 @@
+# Cloudflare Tunnel ingress for OpenAmika (example; the real file + credentials are gitignored).
+# Runs on the ALWAYS-ON host and forwards to the speech gateway on 127.0.0.1:8028 on this same host; the public
+# hostname keeps its Host header, and the gateway requires its own login. No Cloudflare Access or WAF rules needed.
+tunnel: <tunnel-uuid>
+credentials-file: /home/<you>/.cloudflared/<tunnel-uuid>.json
+
+ingress:
+  - hostname: amika.example.com
+    service: http://127.0.0.1:8028
+    originRequest:
+      httpHostHeader: amika.example.com
+  - service: http_status:404

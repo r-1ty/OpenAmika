@@ -4,7 +4,7 @@ Query and document vectors from different models must never be mixed (Amika_Embe
 README), so switching the embedder means re-embedding every stored document vector in one pass while the
 brain is stopped. This script does that for one profile folder (memory_f/<profile>):
 
-  python -X utf8 migrate_embeddings.py --profile ..\\memory_f\\live --url http://127.0.0.1:8011 --model bge-m3-d768
+  python -X utf8 migrate_embeddings.py --profile ..\\memory_f\\live --url http://127.0.0.1:8032 --model bge-m3-d768
   python -X utf8 migrate_embeddings.py --profile ... --apply          # write; dry run otherwise
 
 What --apply does, in order:
@@ -41,8 +41,10 @@ from f_method import CandidateF  # noqa: E402
 
 def http_embed(url: str, texts, task_type: str, timeout: float = 120.0):
     body = json.dumps({"texts": list(texts), "task_type": task_type}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url.rstrip("/") + "/embed", data=body, method="POST",
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if os.getenv("AMIKA_SERVICE_TOKEN"):
+        headers["X-Amika-Service-Token"] = os.getenv("AMIKA_SERVICE_TOKEN")
+    req = urllib.request.Request(url.rstrip("/") + "/embed", data=body, method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as response:
         data = json.load(response)
     vectors = data.get("embeddings")
@@ -182,7 +184,7 @@ def migrate(profile: Path, url: str, model_name: str, apply: bool, batch_size: i
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", required=True, help="memory_f/<profile> folder")
-    ap.add_argument("--url", default=os.getenv("AMIKA_EMBEDDING_URL", "http://127.0.0.1:8011"))
+    ap.add_argument("--url", default=os.getenv("AMIKA_EMBEDDING_URL", "http://127.0.0.1:8032"))
     ap.add_argument("--model", default="bge-m3-d768", help="model tag the service reports and the marker records")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--batch-size", type=int, default=32)

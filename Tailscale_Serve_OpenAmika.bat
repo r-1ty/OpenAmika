@@ -16,7 +16,7 @@ if errorlevel 1 (
 
 set "CHAT="
 for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Get-Content settings.json -Raw | ConvertFrom-Json).chat_port"`) do set "CHAT=%%p"
-if "%CHAT%"=="" set "CHAT=53000"
+if "%CHAT%"=="" set "CHAT=8028"
 
 rem "call tailscale": this script goes on afterwards whatever form the CLI takes (a .cmd returns only through call).
 rem No ")" in an echo inside a block: it would end the block, and the script would stop there.

@@ -6,11 +6,11 @@ paths):
         [--runs 2] [--timeout 2] [--gap 0.3] [--cases tests\fixtures\chime_cases.json]
         [--eagerness 0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.95,0.99,1]
     envs\speech\Scripts\python.exe scripts\eval_chime_advisor.py --advisor brain [--model surface:ollama:gemma3:4b]
-        [--url http://127.0.0.1:5202] [--timeout 8] [...]
+        [--url http://127.0.0.1:8029] [--timeout 8] [...]
 
 --advisor decide (the default) asks a decision server at --url, through the same ask_decide the service uses.
 --advisor brain asks her own model through her running brain (POST /api/build_f/advise; --url is the brain's
-address, $HANE_URL or http://127.0.0.1:5202 when not given), the model her quick role runs on or the surface
+address, $HANE_URL or http://127.0.0.1:8029 when not given), the model her quick role runs on or the surface
 option --model names: one small call per question, booked in her usage ledger, counted toward the brain's
 advise_per_hour. --timeout defaults to the service's wait for that advisor: 2 s for decide, 8 s for brain.
 

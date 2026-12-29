@@ -126,6 +126,15 @@ def is_address(name):
     return True
 
 
+def _canonical_ip(value):
+    """Canonical IP string (IPv4-mapped IPv6 collapsed to IPv4), or None for a host name."""
+    try:
+        ip = ipaddress.ip_address(str(value or "").split("%", 1)[0])
+    except ValueError:
+        return None
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
 def through_a_proxy(host, scope):
     """True when the Host names a port other than the one the gateway listens on (scope["server"]). A browser that
     reaches the gateway itself names the gateway's own port; Tailscale Serve and a reverse proxy hand the browser's
@@ -157,7 +166,7 @@ def _allowed_entry(entry):
         return None, f"write the name only: {name}" if name else "write a host name, *.example.org or an IP address"
     name = entry if is_address(entry) else host_name(entry)          # an IPv6 address with brackets or without
     if name and is_address(name):
-        return str(ipaddress.ip_address(name)), None      # as a browser writes it in Host: "FD00:0::2" is "fd00::2"
+        return _canonical_ip(name), None                  # as a browser writes it in Host: "FD00:0::2" is "fd00::2"
     if name and not name.isascii():
         # the browser sends a name in another script in its xn-- form; a name whose letters the older rules of
         # Python's codec write otherwise than a browser (the German sharp s) is not guessed at
@@ -199,20 +208,27 @@ def allowed_extra_hosts(value=None):
 
 def listed(name, extra):
     """True for a name in `extra` ("*.example.org": a name under example.org, not example.org itself). An IP address
-    matches only itself, never a "*." entry ("*.20" lists no address)."""
+    matches only itself (IPv6 spellings and IPv4-mapped IPv6 compare as addresses), never a "*." entry."""
     if not name:
         return False
-    if is_address(name):
-        return str(ipaddress.ip_address(name)) in extra
+    canonical = _canonical_ip(name)
+    if canonical is not None:
+        return canonical in {_canonical_ip(entry) for entry in extra if is_address(entry)}
     return any(name.endswith(entry[1:]) if entry.startswith("*.") else name == entry for entry in extra)
 
 
 def host_allowed(name, extra=(), secure=False, proxied=False):
-    """True for a name of this PC: a local one, or an IP address in `extra`, at any port; a Tailscale Serve name over
-    https (secure) and a host name in `extra` over either scheme, each only when proxied (through_a_proxy)."""
+    """True for a name of this PC: a local one (localhost, 127.0.0.1, ::1 in any IPv6 spelling, or their mapped
+    forms), or an IP address in `extra`, at any port; a Tailscale Serve name over https (secure) and a host name in
+    `extra` over either scheme, each only when proxied (through_a_proxy)."""
     if not name:
         return False
-    if name in LOCAL_NAMES or (is_address(name) and listed(name, extra)):
+    canonical = _canonical_ip(name)
+    if canonical is not None:
+        if canonical in LOCAL_NAMES:
+            return True
+        return canonical in {_canonical_ip(entry) for entry in extra if is_address(entry)}
+    if name in LOCAL_NAMES:
         return True
     return proxied and (listed(name, extra) or (secure and name.endswith(TAILSCALE_SUFFIX)))
 
@@ -234,7 +250,8 @@ def origin_key(origin):
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None \
             or parts.path or parts.query or parts.fragment:
         return None
-    return parts.scheme, parts.hostname, port or DEFAULT_PORTS[parts.scheme]
+    host = _canonical_ip(parts.hostname) or parts.hostname
+    return parts.scheme, host, port or DEFAULT_PORTS[parts.scheme]
 
 
 def without_default_port(host, scheme):

@@ -1792,9 +1792,9 @@ def check_launcher(engine: Path) -> None:
     settings = ROOT / "settings.json"
     expected = venv_python(engine)
     block = {"enabled": True, "command": [str(expected.relative_to(ROOT) if engine.is_relative_to(ROOT) else expected),
-                                         "main.py", "--port", "8002", "--host", "127.0.0.1"],
+                                         "main.py", "--port", "8031", "--host", "127.0.0.1"],
              "cwd": str(engine.relative_to(ROOT)) if engine.is_relative_to(ROOT) else str(engine),
-             "health": "http://127.0.0.1:8002/ping", "timeout_s": 240}
+             "health": "http://127.0.0.1:8031/ping", "timeout_s": 240}
     hint = (f'settings.json needs  "tts_character": "{VOICE_ID}"  and  "services": {{"tts": '
             f'{json.dumps(block)}}}  (settings.example.json has both)')
     if not settings.is_file():
@@ -1802,7 +1802,7 @@ def check_launcher(engine: Path) -> None:
         if IS_LINUX:
             setup = "./scripts/setup_linux.sh"
         row("-- ", "launcher", f"settings.json not found yet: the core setup ({setup}) creates it with the "
-            "\"services.tts\" block that starts this server on port 8002")
+            "\"services.tts\" block that starts this server on port 8031")
         return
     try:
         cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
@@ -2107,13 +2107,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Done: {and_list(parts)} {'is' if len(parts) == 1 else 'are'} in place." if parts else "Done.")
     elif IS_WIN:
         print("Done. Next:  .\\Start_OpenAmika.bat   (or double-click it: her voice server starts with the rest; the page "
-              "opens at http://localhost:53000)")
+              "opens at http://localhost:8028)")
         print(f"Check everything first, without starting anything:  {check}")
     else:
         start = "./start_openamika.sh" if IS_LINUX else "<brain python> launch.py"
         print(f"Done. Next:  {check}   then   {start}")
     if not bad and not args.verify and not args.assets_only:
-        command = [str(venv_python(engine)), str(engine / "main.py"), "--port", "8002"]
+        command = [str(venv_python(engine)), str(engine / "main.py"), "--port", "8031"]
         print("Run the voice server alone:  " + (subprocess.list2cmdline(command) if IS_WIN else shlex.join(command)))
     return rc or (1 if bad else 0)
 

@@ -92,6 +92,12 @@ def settings(tmp_path):
 
 def test_a_reserved_port_moves_in_settings_json_and_nothing_else_changes(tmp_path):
     path = settings(tmp_path)
+    cfg = json.loads(path.read_text("utf-8"))
+    cfg["chat_port"], cfg["tts_url"] = 53000, "http://127.0.0.1:8002"   # an old settings.json
+    cfg["embedder"]["port"] = 8011
+    cfg["services"]["tts"]["command"][2:4] = ["--port", "8002"]
+    cfg["services"]["tts"]["health"] = "http://127.0.0.1:8002/ping"
+    path.write_text(json.dumps(cfg, indent=2), "utf-8")
     before = json.loads(path.read_text("utf-8"))
     ranges = [(52950, 53049), (8000, 8010)]
     reserved = {53000, 8002}
@@ -142,12 +148,12 @@ def rows(report):
 
 def test_the_preflight_binds_instead_of_connecting(quiet, monkeypatch):
     cfg = json.loads((ROOT / "settings.example.json").read_text("utf-8"))
-    cfg["tts_url"] = "http://127.0.0.1:1"
+    cfg["chat_port"], cfg["tts_url"] = 53000, "http://127.0.0.1:1"
     monkeypatch.setattr(launch, "bind_state", lambda port, host="127.0.0.1": "reserved" if port == 53000 else "")
     got = rows(launch.preflight(cfg, None, None, None, None, [], [], []))
     level, detail = got["web/speech port"]
     assert level == "err" and "reserved by Windows (excluded range 52950-53049" in detail and "chat_port" in detail
-    assert got["brain port"] == ("ok", "5202 free")
+    assert got["brain port"] == ("ok", "8029 free")
 
 
 def test_a_failed_start_keeps_the_window_open_and_names_the_log(tmp_path):

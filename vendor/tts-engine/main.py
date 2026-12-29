@@ -47,7 +47,7 @@ PC's address on a network opens it to other machines on purpose: they name it as
 request that carries one gets 403 unless ``--cors``; a browser adds one to every WebSocket handshake and POST, so
 no web page gets onto its Socket.IO. A host name given as ``--host`` keeps the name check.
 
-    python main.py --port 8002 --host 127.0.0.1 [--device auto|cuda|cuda:1|cpu|mps] [--no-half]
+    python main.py --port 8031 --host 127.0.0.1 [--device auto|cuda|cuda:1|cpu|mps] [--no-half]
 """
 from __future__ import annotations
 
@@ -84,6 +84,11 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 ENGINE_DIR = Path(__file__).resolve().parent
+_ROOT_DIR = ENGINE_DIR.parent.parent
+if str(_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_ROOT_DIR))
+from net_bind import bind_tcp_sockets, canonical_ip, format_url, parse_bind_hosts  # noqa: E402
+
 SERVER_NAME = "OpenAmika voice server (a MekaHime build of GPT-SoVITS)"
 SERVER_VERSION = "1.0.0"  # derived from the OpenSakura voice server 1.0.0
 IS_WIN = os.name == "nt"
@@ -176,8 +181,9 @@ SEED_SPAN = 2 ** 32                  # upstream also seeds numpy, which takes 0 
 # ----------------------------------------------------------------------------- CLI
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=SERVER_NAME)
-    ap.add_argument("--port", type=int, default=8002)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8031)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address or comma-separated list; :: is a dual-stack wildcard")
     ap.add_argument("--device", default="auto", help="auto (cuda > mps > cpu), cuda, cuda:N, cpu or mps")
     ap.add_argument("--half", action=argparse.BooleanOptionalAction, default=None,
                     help="fp16 inference (default: on for CUDA, off elsewhere)")
@@ -1411,24 +1417,44 @@ LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")    # this computer's own names f
 
 def own_names(bind: str) -> Optional[tuple[str, ...]]:
     """The names a request may give the server started with --host `bind`: this computer's own and, for another
-    loopback address (127.0.0.2), that address too. None for an address that other machines reach (0.0.0.0, ::,
-    this PC's address on a network): opened to them on purpose, it answers any name. A --host that is not an
-    address (localhost, a host name) keeps the name check, so a spelling read the wrong way never turns it off."""
-    bind = bind.strip().lower()
-    try:
-        loopback = ipaddress.ip_address(bind).is_loopback
-    except ValueError:
+    loopback address (127.0.0.2 or ::1), that address too; `bind` may be a comma-separated list. None for any
+    wildcard or address that other machines reach (0.0.0.0, ::, this PC's address on a network): opened to them on
+    purpose, it answers any name. A --host that is not an address (localhost, a host name) keeps the name check, so a
+    spelling read the wrong way never turns it off."""
+    hosts = parse_bind_hosts(bind)
+    if not hosts:
         return LOCAL_NAMES
-    return (*LOCAL_NAMES, bind) if loopback else None
+    names = list(LOCAL_NAMES)
+    for raw in hosts:
+        text = raw.strip().lower()
+        try:
+            ip = ipaddress.ip_address(text.split("%", 1)[0])
+        except ValueError:
+            continue
+        target = getattr(ip, "ipv4_mapped", None) or ip
+        if not target.is_loopback:
+            return None
+        names.append(str(target))
+    return tuple(names)
 
 
 def local_name(host: Optional[str], names: tuple[str, ...] = LOCAL_NAMES) -> bool:
     """A request's Host header gives one of the server's own names. A page from another site can make its own name
     lead to 127.0.0.1 (DNS rebinding) and so reach the port, but the name it sends is still its own."""
     try:
-        return bool(host) and urlsplit("//" + host).hostname in names
+        name = urlsplit("//" + host).hostname if host else None
     except ValueError:                  # a malformed name, such as "[::1"
         return False
+    if not name:
+        return False
+    try:
+        ip = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return name.lower() in names
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        return False
+    wanted = canonical_ip(name)
+    return any(canonical_ip(candidate) == wanted for candidate in names)
 
 
 class Server:
@@ -1665,14 +1691,24 @@ class Server:
         app.router.add_get("/", index)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.5)
         await runner.setup()
+        hosts = parse_bind_hosts(self.args.host) or ("127.0.0.1",)
+        sockets = []
         try:
-            await web.TCPSite(runner, self.args.host, self.args.port).start()
+            sockets = bind_tcp_sockets(hosts, self.args.port)
+            for sock in sockets:
+                await web.SockSite(runner, sock).start()
         except OSError as e:
-            LOG.error("cannot listen on %s:%d: %s", self.args.host, self.args.port, e)
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            LOG.error("cannot listen on %s:%d: %s", ", ".join(hosts), self.args.port, e)
             await runner.cleanup()
             return 1
-        LOG.info("%s %s listening on http://%s:%d (speakers: %s)", SERVER_NAME, SERVER_VERSION, self.args.host,
-                 self.args.port, ", ".join(self.speakers))
+        actual_port = sockets[0].getsockname()[1]
+        LOG.info("%s %s listening on %s (speakers: %s)", SERVER_NAME, SERVER_VERSION,
+                 ", ".join(format_url("http", host, actual_port) for host in hosts), ", ".join(self.speakers))
         try:
             await asyncio.get_running_loop().run_in_executor(self.pool, self._startup)
             if self.engine.state != "ready":

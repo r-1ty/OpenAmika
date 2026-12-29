@@ -121,12 +121,19 @@ use different GPUs/devices/models.
 - `tts`: existing `vendor/tts-engine` engine with `--host <lan-ip> --port 8031 --character ...`; no built-in auth,
   so restrict 8031 by firewall to the always-on host.
 - `vision`: `vision/vlm_service.py --host <lan-ip> --port 8033 --model <model> --device cuda
-  --feed-url ws://<always-on-host>:8028/ws/vlm_feed`; requires service token for `/api/*` and the feed connection.
+  --feed-mode listen`; listens on its token-guarded `/ws/feed` and the always-on gateway pushes frames to it over LAN
+  (the gateway itself stays loopback-only). `--feed-mode connect` keeps the same-host behaviour (the service dials the
+  gateway's `/ws/vlm_feed`).
 - `embedder`: `brain/embed_server.py --port 8032 --model BAAI/bge-m3 --tag bge-m3-d768 ...` bound to LAN with
   service token check.
 - Per-host `.env` supplies bind addresses, device, model, token, peer URLs; all gitignored.
 - Rendering: `AMIKA_SERVICE_TOKEN` shared by always-on host and GPU hosts; generated with a local command, never
   committed.
+- IPv6 dual-stack: shared `net_bind.py` lets every GPU service take one address or a comma-separated list; `::` alone
+  is a dual-stack wildcard (`IPV6_V6ONLY=0`), `0.0.0.0,::` binds separate per-family listeners. IPv6 literals in URLs
+  are bracketed (`http://[2001:db8::20]:8033`); the gateway/brain/messengers/cloudflared stay on IPv4 loopback
+  `127.0.0.1` on the always-on host. Remote auth canonicalizes IPv4-mapped/IPv6 client addresses (forwarded headers
+  included) and buckets non-loopback IPv6 rate limits by `/64`; Host/Origin guards understand IPv6 spellings.
 
 ### 3.3 STT as a remote service (new boundary)
 
@@ -163,7 +170,9 @@ is utterance-to-text.
   - `vision/vlm_service.py`: add `--host` LAN bind and service-token checks on `/api/latest`, `/api/health`, other
     routes; allow extra headers on its feed WebSocket client.
   - Gateway `/ws/vlm_feed`: currently local-only; allow a connection carrying a valid service token from a
-    configured GPU service peer (never tunneled browser callers), while keeping browser/local rules unchanged.
+    configured GPU service peer (never tunneled browser callers), while keeping browser/local rules unchanged. Since
+    the gateway binds loopback only, a remote vision service listens on `/ws/feed` (`--feed-mode listen`, token
+    required) and the gateway's `_vlm_push_loop` connects out to it over LAN and sends the same prompt/frame messages.
   - `AMIKA_VLM_URL` points at the GPU host; frames still enter the browser->gateway pipeline and are fanned out to
     the remote vision service over LAN. When `AMIKA_VLM_URL` is empty, vision is disabled as today.
 - Embedder:

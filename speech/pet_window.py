@@ -100,16 +100,21 @@ _job_lock = threading.Lock()     # one install_start at a time, from its checks 
 
 
 # ── who may ask ─────────────────────────────────────────────────────────────────────────────────────────────────
+def _canonical_ip(value):
+    try:
+        ip = ipaddress.ip_address(str(value or '').split('%')[0])
+    except ValueError:
+        return None
+    return str(getattr(ip, 'ipv4_mapped', None) or ip)
+
+
 def is_local(client_host, headers) -> bool:
     """True when the request comes from this PC itself, straight to the server: only then may a page open a window on
-    this desktop. Three things must hold. The caller's address is loopback. Nothing forwarded the request (FORWARDED).
-    And the page was addressed by a local name: a web site that points its own domain at 127.0.0.1 (DNS rebinding)
-    still sends its domain in Host."""
-    try:
-        address = ipaddress.ip_address(str(client_host or '').split('%')[0])
-    except ValueError:
-        return False
-    if not (getattr(address, 'ipv4_mapped', None) or address).is_loopback:
+    this desktop. Three things must hold. The caller's address is loopback (IPv6 and IPv4-mapped included). Nothing
+    forwarded the request (FORWARDED). And the page was addressed by a local name: a web site that points its own
+    domain at 127.0.0.1 (DNS rebinding) still sends its domain in Host."""
+    address = _canonical_ip(client_host)
+    if address is None or not ipaddress.ip_address(address).is_loopback:
         return False
     if any(headers.get(name) for name in FORWARDED):
         return False
@@ -117,7 +122,12 @@ def is_local(client_host, headers) -> bool:
         name = urlsplit('//' + str(headers.get('host') or '')).hostname
     except ValueError:
         return False
-    return (name or '').lower() in LOCAL_NAMES
+    if not name:
+        return False
+    canonical = _canonical_ip(name)
+    if canonical is not None:
+        return canonical in LOCAL_NAMES or ipaddress.ip_address(canonical).is_loopback
+    return name.lower() in LOCAL_NAMES
 
 
 # ── platform support, which Python, and does it have pywebview ─────────────────────────────────────────────────

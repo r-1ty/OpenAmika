@@ -1343,7 +1343,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_her_address_comes_from_the_launcher_never_from_the_request(self):
         for env, base in (({"AMIKA_CHAT_URL": "http://localhost:53010"}, "http://localhost:53010"),
-                          ({"YUMEHA_PORT": "53020"}, "http://localhost:53020"), ({}, "http://localhost:53000")):
+                          ({"YUMEHA_PORT": "53020"}, "http://localhost:53020"), ({}, "http://localhost:8028")):
             self.env.clear()
             self.env.update(env)
             self.window.open = False
