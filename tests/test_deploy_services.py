@@ -37,8 +37,14 @@ def test_gateway_has_no_stt_or_vlm_runtime_and_brain_has_no_gpu_stack():
         assert "torch==2.10.0" in deps and "torchaudio==2.10.0" in deps
         assert "funasr" in deps and "modelscope" in deps
     assert stt_extras["ggml"] == []
-    embedder = " ".join(project("embedder")["project"]["dependencies"]).lower()
-    assert "sentence-transformers" in embedder
+    embedder = project("embedder")
+    embedder_base = " ".join(embedder["project"]["dependencies"]).lower()
+    assert "torch" not in embedder_base and "sentence-transformers" not in embedder_base
+    embedder_extras = embedder["project"]["optional-dependencies"]
+    assert set(embedder_extras) == {"cu128", "cu126"}
+    for extra in ("cu128", "cu126"):
+        deps = " ".join(embedder_extras[extra]).lower()
+        assert "torch==2.10.0" in deps and "sentence-transformers" in deps
     tts = project("tts")
     assert tts["project"]["requires-python"] == ">=3.11,<3.12"
     tts_base = " ".join(tts["project"]["dependencies"]).lower()
@@ -49,11 +55,13 @@ def test_gateway_has_no_stt_or_vlm_runtime_and_brain_has_no_gpu_stack():
         deps = " ".join(tts_extras[extra]).lower()
         assert "torch==2.9.1" in deps and "torchaudio==2.9.1" in deps and "transformers==4.57.6" in deps
     # uv conflicting extras: accelerator builds are mutually exclusive; no ROCm profile was added
-    for name in ("stt", "tts"):
+    for name in ("stt", "embedder", "tts"):
         data = project(name)
         assert data["tool"]["uv"]["conflicts"]
         indexes = " ".join(i["url"] for i in data["tool"]["uv"]["index"])
-        assert "cu128" in indexes and "cu126" in indexes and "cpu" in indexes and "rocm" not in indexes
+        assert "cu128" in indexes and "cu126" in indexes and "rocm" not in indexes
+        if name != "embedder":
+            assert "cpu" in indexes
     # The STT lock must stay installable on Linux Python 3.11/3.12: old source-only numba/llvmlite fail to build there.
     stt_lock = (SERVICES / "stt" / "uv.lock").read_text(encoding="utf-8")
     assert 'name = "numba"\nversion = "0.53.1"' not in stt_lock

@@ -1,13 +1,25 @@
 # BAAI/bge-m3 embedder environment (GPU host only).
-#   uv sync --project deploy/services/embedder --frozen
+# Sync ONE accelerator extra:
+#   uv sync --project deploy/services/embedder --frozen --extra cu128   # NVIDIA Turing/RTX 20xx+ (default)
+#   uv sync --project deploy/services/embedder --frozen --extra cu126   # NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx)
 # Weights are fetched separately with:
-#   uv run --project deploy/services/embedder --frozen python brain/embed_server.py --download
+#   uv run --project deploy/services/embedder --frozen --extra cu128 python brain/embed_server.py --download
 [project]
 name = "openamika-embedder"
 version = "0.0.0"
 description = "OpenAmika BAAI/bge-m3 embedding service"
 requires-python = ">=3.11,<3.13"
-dependencies = [
+dependencies = []
+
+[project.optional-dependencies]
+cu128 = [
+    "torch==2.10.0",
+    "sentence-transformers>=3.0,<6",
+    "transformers>=4.40,<6",
+    "huggingface_hub>=0.23,<2",
+    "numpy>=1.26",
+]
+cu126 = [
     "torch==2.10.0",
     "sentence-transformers>=3.0,<6",
     "transformers>=4.40,<6",
@@ -17,11 +29,22 @@ dependencies = [
 
 [tool.uv]
 package = false
+conflicts = [
+    [{ extra = "cu128" }, { extra = "cu126" }],
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
+torch = [
+    { index = "pytorch-cu128", extra = "cu128" },
+    { index = "pytorch-cu126", extra = "cu126" },
+]

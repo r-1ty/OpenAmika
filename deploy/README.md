@@ -38,7 +38,8 @@ uv sync --project deploy/services/stt --frozen --extra cu128    # default: NVIDI
 # uv sync --project deploy/services/stt --frozen --extra cu126  # GTX 9xx/10xx (legacy CUDA 12.6)
 # uv sync --project deploy/services/stt --frozen --extra cpu    # PyTorch CPU
 # uv sync --project deploy/services/stt --frozen --extra ggml   # torch-free SenseVoice.cpp Vulkan/CPU
-uv sync --project deploy/services/embedder --frozen
+uv sync --project deploy/services/embedder --frozen --extra cu128  # default: NVIDIA Turing/RTX 20xx+
+# uv sync --project deploy/services/embedder --frozen --extra cu126  # GTX 9xx/10xx (legacy CUDA 12.6)
 uv sync --project deploy/services/tts --frozen --extra cu128    # default: NVIDIA Turing/RTX 20xx+
 # uv sync --project deploy/services/tts --frozen --extra cu126  # GTX 9xx/10xx (legacy CUDA 12.6)
 # uv sync --project deploy/services/tts --frozen --extra cpu    # CPU (Polaris / CPU-only host)
@@ -46,8 +47,9 @@ uv sync --project deploy/services/tts --frozen --extra cu128    # default: NVIDI
 
 The projects are independent on purpose: the gateway uses CPU PyTorch, the embedder uses CUDA PyTorch, and TTS pins
 Python 3.11, numpy 1.26 and PyTorch 2.9. TTS therefore has its own lock rather than a conflicting shared workspace.
-STT and TTS select their PyTorch build through conflicting uv extras (`cu128` default, `cu126` legacy CUDA, `cpu`);
-STT also has a torch-free `ggml` extra for the SenseVoice.cpp Vulkan/CPU backend. There is no ROCm profile. uv's
+STT, the embedder and TTS select their PyTorch build through conflicting uv extras (`cu128` default, `cu126` legacy
+CUDA; STT and TTS also have `cpu`); STT also has a torch-free `ggml` extra for the SenseVoice.cpp Vulkan/CPU backend.
+The embedder has no CPU extra. There is no ROCm profile. uv's
 cache shares identical package files between environments, and a host never receives environments or models for
 services it does not run. Each project has one `uv.lock` covering every extra; sync with `--frozen`.
 
@@ -74,6 +76,8 @@ services it does not run. Each project has one `uv.lock` covering every extra; s
      python speech/remote_auth.py hash-password
      python speech/remote_auth.py session-secret
      ```
+     Put the generated hash in single quotes in `.env` (for example `AMIKA_AUTH_PASSWORD_HASH='scrypt$...'`):
+     systemd-compose expands `$` in `.env`, and the scrypt hash contains literal dollar signs.
    - model keys can stay in `brain/.env` as before or live in this `.env` (dotenv in the brain reads `brain/.env`;
      systemd-compose passes this `.env` to the process environment too).
 4. `cp deploy/always-on/cloudflared.yml.example deploy/always-on/cloudflared.yml`, fill in the tunnel id, credentials
@@ -94,7 +98,8 @@ services it does not run. Each project has one `uv.lock` covering every extra; s
    - STT (ggml/Vulkan or ggml/CPU backend): `python scripts/setup_stt_ggml.py` (builds the pinned SenseVoice.cpp
      worker under `vendor/stt-ggml/` and downloads a pinned GGUF to `speech/models/ggml/`; needs git, cmake, a C++17
      compiler and for Vulkan `glslc` + Vulkan headers/loader; `--model q8_0|fp16|q5_k`, `--cpu-only`, `--skip-*`).
-   - Embedder: `uv run --project deploy/services/embedder --frozen python brain/embed_server.py --download`.
+   - Embedder: `uv run --project deploy/services/embedder --frozen --extra cu128 python brain/embed_server.py
+     --download` (use the same `--extra cu126` on Maxwell/Pascal/Volta cards).
    - TTS: let uv own the packages, while the existing setup script fetches the pinned GPT-SoVITS checkout, pretrained
      models and voice into `vendor/tts-engine/`:
      ```
@@ -140,7 +145,8 @@ Polaris, or `stt-cuda126` + `tts-cuda126` on a GTX 10).
 | `stt-cpu` | No usable GPU | SenseVoice.cpp ggml CPU (or `--backend torch --device cpu`) | — | `ggml` / `cpu` |
 | `tts-cpu` | No supported GPU (Polaris gfx803, CPU-only host) | — | GPT-SoVITS CPU fp32, batch 1, tuned threads | `cpu` |
 
-There is no ROCm profile (not tested). Notes:
+The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` entry; on a GTX 10 sync it with
+`uv sync --project deploy/services/embedder --frozen --extra cu126`. There is no ROCm profile (not tested). Notes:
 
 - **GTX 10 (Pascal)**: PyTorch cu126 wheels still include sm_60/61 kernels, so both services stay on the same
   GPT-SoVITS/SenseVoice code and Amika's fine-tuned voice, with GPU acceleration. CUDA 12.6 is the last CUDA line with

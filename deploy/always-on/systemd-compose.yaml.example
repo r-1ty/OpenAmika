@@ -6,8 +6,8 @@ name: amika-always-on
 
 services:
   brain:
-    command: ["${BRAIN_PYTHON:?set BRAIN_PYTHON in .env}", "-u", "brain/webui.py"]
-    working_dir: ../..
+    command: ["${BRAIN_PYTHON:?set BRAIN_PYTHON in .env}", "-u", "webui.py"]
+    working_dir: ../../brain
     env_file: .env
     restart: always
     healthcheck:
@@ -18,8 +18,8 @@ services:
       start_period: 60s
 
   gateway:
-    command: ["${GATEWAY_PYTHON:?set GATEWAY_PYTHON in .env}", "-u", "speech/api.py"]
-    working_dir: ../..
+    command: ["${GATEWAY_PYTHON:?set GATEWAY_PYTHON in .env}", "-u", "api.py"]
+    working_dir: ../../speech
     env_file: .env
     restart: always
     depends_on:
@@ -34,8 +34,8 @@ services:
   # Discord / Telegram bots (optional; remove this service if unused, and sync the brain project with
   # --extra messengers only when you keep it).
   messengers:
-    command: ["${BRAIN_PYTHON}", "-u", "messengers/service.py"]
-    working_dir: ../..
+    command: ["${BRAIN_PYTHON}", "-u", "service.py"]
+    working_dir: ../../messengers
     env_file: .env
     restart: on-failure
 
