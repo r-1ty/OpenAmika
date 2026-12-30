@@ -1,24 +1,24 @@
-"""Fused Triton kernels for the single-sentence GPT-SoVITS AR decoder.
+"""Fused Triton kernels for the GPT-SoVITS AR decoder (single-sentence and batched fragments).
 
 The accelerated AR decoder (``GPT_SoVITS.Accel.PyTorch.AR.backends.torch_static_cuda_graph.T2SDecoder``) is loaded
 separately from the legacy ``t2s_model`` and is not touched by ``weight_quant``.  On Pascal-class CUDA cards its
-FP32 batch-1 token loop is dominated by many tiny kernels: the 96 transformer linears and the 24 attention layers each
+FP32 token loop is dominated by many tiny kernels: the 96 transformer linears and the 24 attention layers each
 run a CUDA-graph replay with host-like launch granularity on the GPU.  This module replaces those module forwards with
-three fused kernels that work in the existing CUDA graphs:
+fused kernels that work in the existing CUDA graphs for both single-sentence and batched sentence fragments:
 
 * ``TritonInt8Linear`` stores the decoder's transformer ``nn.Linear`` weights as per-row INT8 + FP32 scale and
-  dequantizes them inside one GEMV kernel, cutting the batch-1 weight stream from ~302 MB FP32 to ~76 MB INT8 per
-  token.  The small output head and BERT projection stay FP32.  Prefill (M > 4) is a real GEMM, so it dequantizes one
-  layer at a time and uses cuBLAS instead of the batch-1 GEMV kernel.
-* ``_fused_attn_decode_kernel`` writes the new K/V cache entry and computes the batch-1 causal attention (QK, online
-  softmax, PV) in one kernel instead of scatter + SDPA + layout kernels.
-* ``_fused_add_layernorm_kernel`` fuses the two residual adds and LayerNorms per transformer layer, and the linear1
-  kernel folds FeedForward's ReLU.
+  dequantizes them inside one fused kernel, cutting the weight stream from ~302 MB FP32 to ~76 MB INT8 per token.
+  Decode with 2-4 rows shares each weight block across the batch rows; prefill (M > 4) is a real GEMM, so it
+  dequantizes one layer at a time and uses cuBLAS.  The small output head and BERT projection stay FP32.
+* ``_fused_attn_decode_kernel`` writes the new K/V cache entries and computes the causal attention (QK, online
+  softmax, PV) in one kernel for up to a small batch of rows instead of scatter + SDPA + layout kernels.
+* ``_fused_add_layernorm_kernel`` fuses the two residual adds and LayerNorms per transformer layer for every row,
+  and the linear1 kernel folds FeedForward's ReLU.
 
-The kernels read the current position from the graph's ``input_pos`` buffer on the GPU, so replay does not synchronize
+The kernels read the current positions from the graph's ``input_pos`` buffer on the GPU, so replay does not synchronize
 with the host.  Everything is optional: if Triton is unavailable or a kernel/capture fails, the server logs a warning
 and leaves the upstream modules untouched, or falls back for shapes the fast path does not support (prefill uses
-cuBLAS; batches larger than one use SDPA).
+cuBLAS; attention falls back for unsupported layouts).
 """
 from __future__ import annotations
 
@@ -81,20 +81,63 @@ if triton is not None:
         tl.store(out_ptr + pid_m * stride_om + offs_n, out, mask=n_mask)
 
     @triton.jit
+    def _int8_linear_batch_kernel(
+        x_ptr, w_ptr, scale_ptr, bias_ptr, out_ptr,
+        M, N, K,
+        stride_xm, stride_om,
+        HAS_BIAS: tl.constexpr, RELU: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            k = k0 + offs_k
+            k_mask = k < K
+            w = tl.load(
+                w_ptr + offs_n[:, None] * K + k[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0,
+            ).to(tl.float32)
+            x = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + k[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            acc += tl.sum(x[:, None, :] * w[None, :, :], axis=2)
+        out = acc * tl.load(scale_ptr + offs_n, mask=n_mask, other=0.0)[None, :]
+        if HAS_BIAS:
+            out += tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0)[None, :]
+        if RELU:
+            out = tl.maximum(out, 0.0)
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :],
+            out,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
     def _fused_attn_decode_kernel(
         qkv_ptr, k_cache_ptr, v_cache_ptr, input_pos_ptr, out_ptr,
-        head_dim, max_seq_len, hidden, scale,
+        head_dim, max_seq_len, hidden, scale, n_head,
         BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
     ):
         h = tl.program_id(0)
-        pos = tl.load(input_pos_ptr)
+        b = tl.program_id(1)
+        pos = tl.load(input_pos_ptr + b)
         offs_d = tl.arange(0, BLOCK_D)
         d_mask = offs_d < head_dim
-        q_off = h * head_dim + offs_d
+        qkv_base = b * (3 * hidden) + h * head_dim
+        q_off = qkv_base + offs_d
         q = tl.load(qkv_ptr + q_off, mask=d_mask, other=0.0) * scale
-        k_new = tl.load(qkv_ptr + hidden + q_off, mask=d_mask, other=0.0)
-        v_new = tl.load(qkv_ptr + 2 * hidden + q_off, mask=d_mask, other=0.0)
-        head_base = h * max_seq_len * head_dim
+        k_new = tl.load(qkv_ptr + q_off + hidden, mask=d_mask, other=0.0)
+        v_new = tl.load(qkv_ptr + q_off + 2 * hidden, mask=d_mask, other=0.0)
+        head_base = (b * n_head + h) * max_seq_len * head_dim
         write_off = head_base + (pos - 1) * head_dim + offs_d
         tl.store(k_cache_ptr + write_off, k_new, mask=d_mask)
         tl.store(v_cache_ptr + write_off, v_new, mask=d_mask)
@@ -120,7 +163,7 @@ if triton is not None:
             v_tile = tl.load(v_cache_ptr + tile_off, mask=mask, other=0.0)
             acc = acc * alpha + tl.sum(v_tile * p[:, None], axis=0)
             m_i = m_new
-        tl.store(out_ptr + q_off, acc / l_i, mask=d_mask)
+        tl.store(out_ptr + b * hidden + h * head_dim + offs_d, acc / l_i, mask=d_mask)
 
     @triton.jit
     def _fused_add_layernorm_kernel(
@@ -187,14 +230,27 @@ class TritonInt8Linear(nn.Module):
             return out.view(*orig[:-1], n)
         out = torch.empty((m, n), device=x.device, dtype=x.dtype)
         bias = self.bias if self.bias is not None else self.scale
-        grid = (m, triton.cdiv(n, self.block_n))
-        _int8_linear_kernel[grid](
-            x2, self.weight_q, self.scale, bias, out,
-            m, n, k, x2.stride(0), out.stride(0),
-            HAS_BIAS=self.bias is not None, RELU=relu,
-            BLOCK_N=self.block_n, BLOCK_K=self.block_k,
-            num_warps=self.num_warps,
-        )
+        if m == 1:
+            grid = (1, triton.cdiv(n, self.block_n))
+            _int8_linear_kernel[grid](
+                x2, self.weight_q, self.scale, bias, out,
+                m, n, k, x2.stride(0), out.stride(0),
+                HAS_BIAS=self.bias is not None, RELU=relu,
+                BLOCK_N=self.block_n, BLOCK_K=self.block_k,
+                num_warps=self.num_warps,
+            )
+        else:
+            # Decode rows of a sentence batch share each dequantized weight block, so the weight stream is read once
+            # for the whole batch instead of once per row (as separate batch-1 GEMV launches would do).
+            block_m = 2 if m <= 2 else 4
+            grid = (triton.cdiv(m, block_m), triton.cdiv(n, self.block_n))
+            _int8_linear_batch_kernel[grid](
+                x2, self.weight_q, self.scale, bias, out,
+                m, n, k, x2.stride(0), out.stride(0),
+                HAS_BIAS=self.bias is not None, RELU=relu,
+                BLOCK_M=block_m, BLOCK_N=self.block_n, BLOCK_K=self.block_k,
+                num_warps=self.num_warps,
+            )
         return out.view(*orig[:-1], n)
 
 
@@ -242,16 +298,19 @@ def replace_linear_modules(model: nn.Module) -> int:
 def _fast_attention_call(self: Any, x: torch.Tensor, input_pos: torch.Tensor, kv_cache: Any,
                          attn_mask: torch.Tensor) -> torch.Tensor:
     original = getattr(type(self), "_openamika_original_call")
-    if (x.is_cuda and x.dtype == torch.float32 and x.dim() == 3 and x.shape[0] == 1
-            and x.shape[1] == 1 and self.head_dim <= 128 and self.hidden_dim == self.n_head * self.head_dim):
+    k_cache, v_cache = kv_cache
+    if (x.is_cuda and x.dtype == torch.float32 and x.dim() == 3 and x.shape[1] == 1
+            and x.shape[0] >= 1 and x.shape[0] <= 8
+            and self.head_dim <= 128 and self.hidden_dim == self.n_head * self.head_dim
+            and k_cache.dim() == 4 and k_cache.shape[1] == self.n_head and k_cache.shape[3] == self.head_dim):
+        bsz = int(x.shape[0])
         qkv = self.in_proj(x)
-        k_cache, v_cache = kv_cache
-        out = torch.empty((1, 1, self.hidden_dim), device=x.device, dtype=x.dtype)
+        out = torch.empty((bsz, 1, self.hidden_dim), device=x.device, dtype=x.dtype)
         block_d = 1 << max(0, int(self.head_dim - 1).bit_length())
-        _fused_attn_decode_kernel[(int(self.n_head),)](
+        _fused_attn_decode_kernel[(int(self.n_head), bsz)](
             qkv, k_cache, v_cache, input_pos, out,
             int(self.head_dim), int(k_cache.shape[2]), int(self.hidden_dim), float(self.head_dim ** -0.5),
-            BLOCK_T=256, BLOCK_D=block_d, num_warps=8,
+            int(self.n_head), BLOCK_T=256, BLOCK_D=block_d, num_warps=8,
         )
         return self.out_proj(out)
     return original(self, x, input_pos, kv_cache, attn_mask)
@@ -316,17 +375,19 @@ def _patch_add_layernorm() -> bool:
     original_call = cls.__call__
 
     def fast_call(self: Any, x: torch.Tensor, input_pos: torch.Tensor, kv_cache: Any, *args: Any, **kwds: Any):
-        if x.is_cuda and x.dtype == torch.float32 and x.shape[0] == 1 and x.shape[1] == 1:
+        if (x.is_cuda and x.dtype == torch.float32 and x.shape[1] == 1
+                and x.shape[0] >= 1 and x.shape[0] <= 8):
+            rows = int(x.shape[0])
             attn = self.attention(x, input_pos, kv_cache, *args, **kwds)
             h = torch.empty_like(x)
-            _fused_add_layernorm_kernel[(1,)](
+            _fused_add_layernorm_kernel[(rows,)](
                 x, attn, self.attention_norm.weight, self.attention_norm.bias, h,
                 int(self.hidden_dim), float(self.attention_norm.eps),
                 BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())), num_warps=4,
             )
             ffn = self.feed_forward(h)
             out = torch.empty_like(h)
-            _fused_add_layernorm_kernel[(1,)](
+            _fused_add_layernorm_kernel[(rows,)](
                 h, ffn, self.ffn_norm.weight, self.ffn_norm.bias, out,
                 int(self.hidden_dim), float(self.ffn_norm.eps),
                 BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())), num_warps=4,

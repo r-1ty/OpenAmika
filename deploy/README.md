@@ -175,9 +175,10 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
     `TTS_WEIGHT_QUANT=off|half|int8` (legacy `t2s_model` and SoVITS Linear/Conv weights stored compressed, FP32
     compute; requires `TTS_HALF=0`; mainly a VRAM tradeoff, not a speedup), `TTS_WEIGHT_QUANT_SCOPE=all|gpt|sovits`,
     `TTS_SDPA=auto|math|default` (auto picks math attention on pre-Turing CUDA), `TTS_FULL_STEP_GRAPH=1|0`
-    (single-sentence forward+step CUDA graph), `TTS_CUDA_FP32_FAST_PATH=1|0` (fused CUDA FP32 AR decoder fast path, Triton kernels),
-    `TTS_PROMPT_CPU=1|0` (keep BERT/HuBERT on CPU), `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health` reports the
-    effective values, quantized layer counts, `prompt_cpu`, `sdpa`, `full_step_graph` and `triton`.
+    (forward+step CUDA graphs per batch size), `TTS_CUDA_FP32_FAST_PATH=1|0` (fused CUDA FP32 AR decoder fast path,
+    Triton kernels), `TTS_PROMPT_CPU=1|0` (keep BERT/HuBERT on CPU), `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health`
+    reports the effective values, quantized layer counts, `prompt_cpu`, `sdpa`, `full_step_graph` and
+    `cuda_fp32_fast_path`.
 - **Measured STT notes** (GTX 1080 + RX 570, same 5.55 s sample, warmed median of 3): PyTorch cu126 fp32 on the
   GTX 1080 took 0.081 s (RTF 0.015; peak reserved 1224 MiB) without `inference_mode`; with `inference_mode` it is
   0.062 s (RTF 0.011; 1008 MiB). With `STT_WEIGHT_QUANT=int8` (FP32 compute, int8-stored Linear weights, quantized
@@ -203,18 +204,22 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
   norm buffers).
   Nsight showed why the GPT decoder was the bottleneck: about 58,000 GPU kernels per 3 s request (average ~7 us),
   with GPT ~396 ms of GPU time and SoVITS actually ~123 ms (the upstream SoVITS timer only measures CPU launch,
-  ~0.04 s). The Triton fast path replaces the AR decoder's 96 transformer linears with fused per-row INT8 GEMV
-  kernels (the 1025-way output head and BERT projection stay FP32 to preserve sampling quality), fuses batch-1
-  attention (KV write + QK + online softmax + PV), fuses residual add + LayerNorm and ReLU, combines forward and
-  token step in one CUDA graph, uses a dequantize+cuBLAS GEMM for prefill, and shortlists the top 100 logits in the
-  sampler. Prefill alone dropped from ~25 ms (per-row batch-1 kernel) to ~11 ms; decode linears are ~0.5 ms/token.
-  SoVITS is still FP32 and now roughly half the request (cuDNN convolutions ~0.10 s); further gains there need fused
-  conv/TensorRT or a newer GPU. All 8 warmed final clips were transcribed identically by the live SenseVoice STT
-  service and are in `tts-samples-gtx1080/` for listening; the Triton path allocates ~1.36 GB with prompt encoders on
-  CPU (vs 1.70 GB without it). Profiles use `TTS_WEIGHT_QUANT=off`; the fused path is single-sentence latency
-  focused (multi-sentence batches still use upstream's batched decode loop with the fused modules). `weight_quant.py`
-  still materializes VITS weight-norm hooks before compression, with a regression test, because copying the stale
-  `.weight` collapses output to near silence.
+  ~0.04 s). The Triton fast path replaces the AR decoder's 96 transformer linears with fused INT8 weight-only
+  kernels (the 1025-way output head and BERT projection stay FP32 to preserve sampling quality; 2-4 row decode
+  shares each weight block), fuses batched attention (KV write + QK + online softmax + PV), fuses residual add +
+  LayerNorm and ReLU, combines forward and token step in one CUDA graph per batch size, uses a dequantize+cuBLAS
+  GEMM for prefill, and shortlists the top 100 logits in the sampler. Prefill alone dropped from ~25 ms (per-row
+  batch-1 kernel) to ~11 ms; decode linears are ~0.5 ms/token. SoVITS is still FP32 and now roughly half the request
+  (cuDNN convolutions ~0.10 s); further gains there need fused conv/TensorRT or a newer GPU. All 8 warmed final clips
+  were transcribed identically by the live SenseVoice STT service and are in `tts-samples-gtx1080/` for listening;
+  the Triton path allocates ~1.36 GB with prompt encoders on CPU (vs 1.70 GB without it). Profiles use
+  `TTS_WEIGHT_QUANT=off`. Longer single sentences keep the speedup (15.3 s clip 4.19 s live -> 1.01 s final,
+  RTF 0.272 -> 0.066). Multi-sentence replies were the remaining gap: batches larger than one previously used
+  upstream's token loop; with combined batch graphs and batched kernels a 4-sentence reply went from 3.31 s live
+  (RTF 0.17) to 1.27 s final (RTF 0.061), and an 8-sentence reply from 3.47 s to 1.35 s (RTF 0.070), about 2.6x
+  faster. All long-clip outputs had no dropout-guard retries or warnings and transcribed correctly under the live
+  STT service. `weight_quant.py` still materializes VITS weight-norm hooks before compression, with a regression
+  test, because copying the stale `.weight` collapses output to near silence.
 - `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env and sync command;
   `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching paths/token;
   `detect` inspects `nvidia-smi`/`vulkaninfo` and recommends profiles (override with `--compute-cap 6.1`).

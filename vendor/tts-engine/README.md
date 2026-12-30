@@ -134,7 +134,7 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--character` | first folder in `Speakers/` | speaker loaded at start; requests for another speaker switch to it |
 | `--ref-max-s` | `15` | longest reference clip used whole, with its transcript (upstream's own limit is 10 s; see below) |
 | `--text-split` | `sentence` | `sentence`: every sentence of a run is its own GPT fragment (see [How it uses upstream](#how-it-uses-upstream)); or one of upstream's split methods for the whole run: `cut0` none, `cut1` every 4 phrases, `cut5` every punctuation mark |
-| `--batch-size` | `4` | sentences the GPT stage decodes together (CUDA graphs are captured for 1, 2 and 4; each slot holds ~50 MB of VRAM) |
+| `--batch-size` | `4` | sentences the GPT stage decodes together (CUDA graphs are captured for 1, 2 and 4, including the combined forward+step graph; each slot holds ~50 MB of VRAM) |
 | `--top-k` `--top-p` `--temperature` `--repetition-penalty` `--speed` `--seed` | `15` `1.0` `1.0` `1.35` `1.0` `-1` | sampling (a request may also send `top_k`, `top_p`, `temperature`, `speed`, `seed`; ranges under [Contract](#contract-any-server-that-speaks-this-works)) |
 | `--fragment-interval` | `0.25` | pause between sentences (fragments), seconds |
 | `--trim-silence` / `--no-trim-silence` | on | cut the silence before and after the speech to 0.12 s (see below) |
@@ -144,8 +144,8 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--weight-quant` | `off` | core GPT/SoVITS weight storage `off`, `half` or `int8`, keeping FP32 compute (needs `--no-half`; also `TTS_WEIGHT_QUANT`) |
 | `--weight-quant-scope` | `all` | which core models to compress: `all`, `gpt` or `sovits` (also `TTS_WEIGHT_QUANT_SCOPE`) |
 | `--sdpa` | `auto` | attention backend: `auto` selects `math` on pre-Turing CUDA (Pascal/Volta), where PyTorch's default CUTLASS sm50 fallback is slow, and `default` on Turing+; `math` or `default` force one (also `TTS_SDPA`) |
-| `--full-step-graph` / `--no-full-step-graph` | on | for single-sentence (batch 1) synthesis, capture the transformer forward, prediction, sampling, audio embedding and state update together in one CUDA graph; multi-sentence batches use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
-| `--cuda-fp32-fast-path` / `--no-cuda-fp32-fast-path` | on | on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer linears with FP32 head/BERT, fused batch-1 attention, residual+LayerNorm/ReLU, combined token graph, cuBLAS prefill; Triton kernels); falls back automatically when Triton is unavailable or the model is fp16 (also `TTS_CUDA_FP32_FAST_PATH=0` disables it) |
+| `--full-step-graph` / `--no-full-step-graph` | on | capture the transformer forward, prediction, sampling, audio embedding and state update together in one CUDA graph per runner batch bucket (`1`, `2`, `4`, ...), for single-sentence and multi-sentence batches; the first bound token and slots still in prefill use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
+| `--cuda-fp32-fast-path` / `--no-cuda-fp32-fast-path` | on | on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer linears with FP32 head/BERT, 2-4 row weight-sharing decode, fused batched attention, residual+LayerNorm/ReLU, combined token graphs, cuBLAS prefill; Triton kernels); falls back automatically when Triton is unavailable or the model is fp16 (also `TTS_CUDA_FP32_FAST_PATH=0` disables it) |
 | `--prompt-cpu` / `--no-prompt-cpu` | off | load on CPU and keep BERT/HuBERT on CPU, moving GPT/SoVITS/SV to the GPU: saves about 1.5 GB of VRAM but makes first use of an emotion and Chinese/Japanese target text slower (also `TTS_PROMPT_CPU=1`) |
 | `--threads` | torch default | CPU threads (`torch.set_num_threads`; also `TTS_THREADS`) |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
@@ -166,17 +166,19 @@ hooks otherwise recompute normalized conv weights every request). `--prompt-cpu`
 prompt encoders next to the core models: it makes the first use of an emotion and Chinese/Japanese target text
 slower, so it stays off where VRAM allows.
 
-On Pascal the GPT decoder dominates single-sentence latency, and its cost is spread over thousands of tiny kernels
+On Pascal the GPT decoder dominates latency, and its cost is spread over thousands of tiny kernels
 (about 58,000 per 3 s clip; the decoder's AR model is loaded separately from the legacy `t2s_model`, so
 `--weight-quant` did not touch it). `--sdpa math` (automatic on pre-Turing cards) first replaced PyTorch's slow
-CUTLASS sm50 SDPA fallback with cuBLAS GEMMs. `--full-step-graph` then captures the single-sentence forward +
-prediction + sampling + embeddings + state update in one CUDA graph. `--cuda-fp32-fast-path` replaces the AR decoder's
-transformer linears with fused per-row INT8 weight-only GEMV kernels (keeping the small vocab head and BERT
-projection in FP32), fuses the batch-1 attention (KV write, QK, online softmax, PV), fuses residual adds,
+CUTLASS sm50 SDPA fallback with cuBLAS GEMMs. `--full-step-graph` then captures the steady-state forward +
+prediction + sampling + embeddings + state update in one CUDA graph for each batch bucket, so single-sentence and
+multi-sentence fragments both avoid the per-token Python/launch loop. `--cuda-fp32-fast-path` replaces the AR
+decoder's transformer linears with fused INT8 weight-only kernels (FP32 head/BERT; 2-4 row decode shares each
+weight block across the batch), fuses batched attention (KV write, QK, online softmax, PV), fuses residual adds,
 LayerNorm and ReLU, fuses the sampler's top-k/top-p over the 100 highest-logit candidates, and uses one
 dequantize+cuBLAS GEMM for prefill. Triton 3.5 works on Pascal `sm_61`; on a GTX 1080 this cut a warmed 3.52 s
-English clip from 0.99 s on the pre-change service (RTF 0.28) to 0.27 s (RTF 0.08). If Triton is unavailable or a
-capture fails, the server logs it and falls back to upstream's modules/loop.
+English clip from 0.99 s on the pre-change service (RTF 0.28) to 0.27 s (RTF 0.08), and a 4-sentence 20.9 s reply
+from 3.31 s to 1.29 s (RTF 0.06 vs 0.17). If Triton is unavailable or a capture fails, the server logs it and falls
+back to upstream's modules/loop for the affected batch size.
 
 Start-up loads the models and runs four short warm-up lines (English, Chinese, Japanese, and English with a kana
 word, which loads the language splitter); `/ping` answers `503 loading` until then and `ok` afterwards, which is
