@@ -76,7 +76,8 @@ def create_app(engine=None, token: Optional[str] = None, model: str = "", device
             else:
                 state["engine"] = await run_in_threadpool(
                     SenseVoiceEngine, state["model"], state["device"],
-                    state["tuning"].get("precision", "fp32"), state["tuning"].get("threads"))
+                    state["tuning"].get("precision", "fp32"), state["tuning"].get("threads"),
+                    state["tuning"].get("weight_quant", "off"))
             state["device"] = getattr(state["engine"], "device", state["device"])
             logger.info("SenseVoice loaded in %.2fs on %s (backend=%s)", time.time() - started,
                         state["device"], state["backend"])
@@ -171,7 +172,12 @@ def main(argv=None):
     parser.add_argument("--backend", choices=BACKENDS, default=os.getenv("STT_BACKEND", "torch"),
                         help="torch (PyTorch SenseVoice, CUDA/CPU) or ggml (SenseVoice.cpp Vulkan/CPU)")
     parser.add_argument("--precision", choices=("fp32", "fp16"), default=os.getenv("STT_PRECISION", "fp32"),
-                        help="torch backend model precision (fp16 only on CUDA; ignored by ggml)")
+                        help="torch backend model compute precision (fp16 only on CUDA; slow on Pascal; ignored by "
+                             "ggml)")
+    parser.add_argument("--weight-quant", choices=("off", "half", "int8"),
+                        default=os.getenv("STT_WEIGHT_QUANT", "off"),
+                        help="torch backend weight-only quantization keeping FP32 compute: off, half or int8 "
+                             "(int8 = much less VRAM, similar speed; ignored by ggml)")
     parser.add_argument("--threads", type=int, default=_env_int("STT_THREADS"),
                         help="worker threads (torch: torch.set_num_threads; ggml: -t); default automatic")
     parser.add_argument("--ggml-bin", default=os.getenv("STT_GGML_BIN", str(default_worker_path(ROOT))),
@@ -200,7 +206,9 @@ def main(argv=None):
             ggml_command.append("--flash-attn")
         tuning.update({"gpu": bool(args.ggml_gpu), "flash_attn": bool(args.ggml_flash_attn)})
     else:
-        tuning.update({"precision": args.precision})
+        if args.weight_quant != "off" and args.precision != "fp32":
+            parser.error("--weight-quant requires --precision fp32 (weight-only quantization keeps FP32 compute)")
+        tuning.update({"precision": args.precision, "weight_quant": args.weight_quant})
     model = args.ggml_model if args.backend == "ggml" else args.model
     app = create_app(model=model, device=args.device, backend=args.backend, tuning=tuning,
                      ggml_command=ggml_command, ggml_device=ggml_device)

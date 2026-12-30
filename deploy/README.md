@@ -135,7 +135,7 @@ Polaris, or `stt-cuda126` + `tts-cuda126` on a GTX 10).
 | Profile | Hardware | STT | TTS | Service extra |
 | --- | --- | --- | --- | --- |
 | `stt-cuda128` / `tts-cuda128` | NVIDIA Turing / RTX 20xx+ (sm_75+) | PyTorch SenseVoice CUDA 12.8 | GPT-SoVITS CUDA 12.8, fp16, batch 4, CUDA graphs | `cu128` (default) |
-| `stt-cuda126` / `tts-cuda126` | NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx; driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 | GPT-SoVITS CUDA 12.6, fp32, batch 2 | `cu126` |
+| `stt-cuda126` / `tts-cuda126` | NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx; driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 compute, int8 weight storage | GPT-SoVITS CUDA 12.6, fp32, batch 2 | `cu126` |
 | `stt-vulkan` | Any Vulkan GPU (Polaris gfx803, older AMD/Intel, GTX 10 alternative) | SenseVoice.cpp ggml Vulkan, q8_0 GGUF | — | `ggml` |
 | `stt-cpu` | No usable GPU | SenseVoice.cpp ggml CPU (or `--backend torch --device cpu`) | — | `ggml` / `cpu` |
 | `tts-cpu` | No supported GPU (Polaris gfx803, CPU-only host) | — | GPT-SoVITS CPU fp32, batch 1, tuned threads | `cpu` |
@@ -155,13 +155,24 @@ There is no ROCm profile (not tested). Notes:
   CPUs.
 - **Tuning env vars** (read by the services; CLI flags still override):
   - STT: `STT_BACKEND=torch|ggml`, `STT_DEVICE=auto|cuda:0|cpu` (auto picks CUDA else CPU), `STT_PRECISION=fp32|fp16`
-    (torch CUDA only), `STT_THREADS`, `STT_GGML_BIN`, `STT_GGML_MODEL`, `STT_GGML_GPU=1|0`,
-    `STT_GGML_FLASH_ATTN=1|0`. `/health` reports backend, device, precision/threads and ggml flags.
+    (torch CUDA compute; fp16 is slow on Pascal and should stay `fp32`), `STT_WEIGHT_QUANT=off|half|int8` (torch
+    only: store Linear weights compressed, keep FP32 compute; `int8` greatly cuts VRAM with equal/better speed;
+    requires `STT_PRECISION=fp32`), `STT_THREADS`, `STT_GGML_BIN`, `STT_GGML_MODEL`, `STT_GGML_GPU=1|0`,
+    `STT_GGML_FLASH_ATTN=1|0`. `/health` reports backend, device, precision/weight quant/threads and ggml flags.
     `STT_GGML_FLASH_ATTN` is off by default (on a Polaris RX 570 it gave a small accuracy regression in testing);
     on a multi-GPU host force the ggml Vulkan card with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`
     (or `VK_DRIVER_FILES=...`; use `nvidia_icd.json` for the NVIDIA card), since ggml picks the first Vulkan device.
   - TTS: `TTS_DEVICE=auto|cuda:0|cpu`, `TTS_HALF=1|0`, `TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH=1|0`,
     `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health` reports the effective values.
+- **Measured STT notes** (GTX 1080 + RX 570, same 5.55 s sample, warmed median of 3): PyTorch cu126 fp32 on the
+  GTX 1080 took 0.081 s (RTF 0.015; peak reserved 1224 MiB) without `inference_mode`; with `inference_mode` it is
+  0.062 s (RTF 0.011; 1008 MiB). With `STT_WEIGHT_QUANT=int8` (FP32 compute, int8-stored Linear weights, quantized
+  on the CPU before moving to the GPU) it is ~0.07 s (RTF ~0.013) at only 324 MiB peak reserved (nvidia-smi shows
+  ~352 MiB total GPU use for the service, ~75% less VRAM). `STT_WEIGHT_QUANT=half` gives ~0.066 s and 540 MiB.
+  ggml Vulkan q8_0 took 0.175 s on the GTX 1080 and 0.134 s on the RX 570; a doubled 11.1 s sample took about
+  0.18 s on both Vulkan GPUs, so short ggml timings are dominated by fixed dispatch/graph overhead. On GTX 10,
+  PyTorch cu126 with `STT_WEIGHT_QUANT=int8` is the fastest low-VRAM STT path; use ggml Vulkan where PyTorch has no
+  usable GPU (Polaris or other Vulkan-only cards). The cold first PyTorch call adds ~0.6 s once.
 - `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env and sync command;
   `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching paths/token;
   `detect` inspects `nvidia-smi`/`vulkaninfo` and recommends profiles (override with `--compute-cap 6.1`).

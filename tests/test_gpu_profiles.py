@@ -14,6 +14,8 @@ def test_profiles_cover_legacy_cards_without_rocm():
     assert not any("rocm" in name for name in names)
     assert gpu_profile.PROFILES["stt-vulkan"]["service"] == "stt"
     assert gpu_profile.PROFILES["stt-vulkan"]["extra"] == "ggml"
+    assert gpu_profile.PROFILES["stt-cuda126"]["env"]["STT_WEIGHT_QUANT"] == "int8"
+    assert gpu_profile.PROFILES["stt-cuda128"]["env"]["STT_WEIGHT_QUANT"] == "off"
     assert gpu_profile.PROFILES["tts-cuda126"]["env"]["TTS_HALF"] == "0"
 
 

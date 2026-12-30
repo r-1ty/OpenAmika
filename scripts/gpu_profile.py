@@ -30,16 +30,16 @@ PROFILES: dict[str, dict] = {
         "summary": "SenseVoice PyTorch on CUDA 12.8 (default)",
         "env": {
             "STT_BACKEND": "torch", "STT_DEVICE": "cuda:0", "STT_PRECISION": "fp32",
-            "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "",
+            "STT_WEIGHT_QUANT": "off", "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "",
         },
     },
     "stt-cuda126": {
         "service": "stt", "extra": "cu126",
         "hardware": "NVIDIA Maxwell / Pascal / Volta (GTX 9xx/10xx; driver R560-R580)",
-        "summary": "SenseVoice PyTorch on legacy CUDA 12.6 wheels (Pascal kernels included)",
+        "summary": "SenseVoice PyTorch on legacy CUDA 12.6 wheels (Pascal kernels included), int8 weight storage",
         "env": {
             "STT_BACKEND": "torch", "STT_DEVICE": "cuda:0", "STT_PRECISION": "fp32",
-            "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "",
+            "STT_WEIGHT_QUANT": "int8", "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "",
         },
     },
     "stt-vulkan": {
@@ -48,7 +48,7 @@ PROFILES: dict[str, dict] = {
         "summary": "SenseVoice.cpp ggml Vulkan worker, q8_0 GGUF (scripts/setup_stt_ggml.py)",
         "env": {
             "STT_BACKEND": "ggml", "STT_DEVICE": "vulkan", "STT_PRECISION": "fp32",
-            "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "4",
+            "STT_WEIGHT_QUANT": "off", "STT_GGML_GPU": "1", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "4",
         },
     },
     "stt-cpu": {
@@ -57,7 +57,7 @@ PROFILES: dict[str, dict] = {
         "summary": "SenseVoice.cpp ggml CPU worker (or use a torch cpu extra with --backend torch)",
         "env": {
             "STT_BACKEND": "ggml", "STT_DEVICE": "cpu", "STT_PRECISION": "fp32",
-            "STT_GGML_GPU": "0", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "4",
+            "STT_WEIGHT_QUANT": "off", "STT_GGML_GPU": "0", "STT_GGML_FLASH_ATTN": "0", "STT_THREADS": "4",
         },
     },
     "tts-cuda128": {

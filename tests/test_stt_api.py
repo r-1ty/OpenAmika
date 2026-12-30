@@ -63,6 +63,13 @@ def test_health_reports_backend_and_tuning():
     assert "precision" not in body
 
 
+def test_health_reports_weight_quant():
+    app = stt_api.create_app(engine=FakeEngine(), token=TOKEN, tuning={"precision": "fp32", "weight_quant": "int8"})
+    with TestClient(app) as client:
+        body = client.get("/health").json()
+    assert body["weight_quant"] == "int8" and body["precision"] == "fp32"
+
+
 def test_resolve_torch_device_auto():
     assert asr_engine.resolve_torch_device("auto", True) == "cuda:0"
     assert asr_engine.resolve_torch_device("auto", False) == "cpu"
