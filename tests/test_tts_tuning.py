@@ -15,7 +15,7 @@ _spec.loader.exec_module(voice)
 def test_defaults_unchanged_without_env(monkeypatch):
     for name in ("TTS_DEVICE", "TTS_HALF", "TTS_BATCH_SIZE", "TTS_CUDA_GRAPH", "TTS_THREADS", "TTS_REF_MAX_S",
                  "TTS_PROMPT_CPU", "TTS_WEIGHT_QUANT", "TTS_WEIGHT_QUANT_SCOPE", "TTS_SDPA",
-                 "TTS_FULL_STEP_GRAPH"):
+                 "TTS_FULL_STEP_GRAPH", "TTS_CUDA_FP32_FAST_PATH"):
         monkeypatch.delenv(name, raising=False)
     args = voice.parse_args([])
     assert args.device == "auto"
@@ -29,6 +29,7 @@ def test_defaults_unchanged_without_env(monkeypatch):
     assert args.weight_quant_scope == "all"
     assert args.sdpa == "auto"
     assert args.full_step_graph is True
+    assert args.cuda_fp32_fast_path is True
 
 
 def test_env_sets_tuning_defaults(monkeypatch):
@@ -84,13 +85,16 @@ def test_pascal_runtime_options_from_env_and_cli(monkeypatch):
     monkeypatch.setenv("TTS_PROMPT_CPU", "1")
     monkeypatch.setenv("TTS_SDPA", "math")
     monkeypatch.setenv("TTS_FULL_STEP_GRAPH", "0")
+    monkeypatch.setenv("TTS_CUDA_FP32_FAST_PATH", "0")
     args = voice.parse_args([])
     assert args.weight_quant == "int8" and args.weight_quant_scope == "gpt"
     assert args.prompt_cpu is True and args.sdpa == "math" and args.full_step_graph is False
+    assert args.cuda_fp32_fast_path is False
     args = voice.parse_args(["--weight-quant", "half", "--weight-quant-scope", "sovits", "--no-prompt-cpu",
-                             "--sdpa", "default", "--full-step-graph"])
+                             "--sdpa", "default", "--full-step-graph", "--cuda-fp32-fast-path"])
     assert args.weight_quant == "half" and args.weight_quant_scope == "sovits"
     assert args.prompt_cpu is False and args.sdpa == "default" and args.full_step_graph is True
+    assert args.cuda_fp32_fast_path is True
     monkeypatch.setenv("TTS_WEIGHT_QUANT", "int4")
     with pytest.raises(SystemExit):
         voice.parse_args([])
@@ -98,6 +102,24 @@ def test_pascal_runtime_options_from_env_and_cli(monkeypatch):
     monkeypatch.setenv("TTS_SDPA", "slow")
     with pytest.raises(SystemExit):
         voice.parse_args([])
+
+
+def test_freeze_vits_weight_norm_materializes_weights_once():
+    from types import SimpleNamespace
+
+    class Dec:
+        calls = 0
+
+        def remove_weight_norm(self):
+            self.calls += 1
+            print("Removing weight norm...")
+
+    dec = Dec()
+    tts = SimpleNamespace(vits_model=SimpleNamespace(dec=dec))
+    voice.VoiceEngine._freeze_vits_weight_norm(tts)
+    assert dec.calls == 1
+    voice.VoiceEngine._freeze_vits_weight_norm(SimpleNamespace(vits_model=None))
+    voice.VoiceEngine._freeze_vits_weight_norm(SimpleNamespace(vits_model=SimpleNamespace(dec=object())))
 
 
 def test_sv_embedding_cache_is_per_reference_and_bounded():

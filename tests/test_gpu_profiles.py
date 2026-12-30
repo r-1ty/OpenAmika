@@ -21,8 +21,13 @@ def test_profiles_cover_legacy_cards_without_rocm():
     assert gpu_profile.PROFILES["tts-cuda126"]["env"]["TTS_PROMPT_CPU"] == "1"
     eight = gpu_profile.PROFILES["tts-cuda126-8g"]["env"]
     assert eight["TTS_HALF"] == "0" and eight["TTS_BATCH_SIZE"] == "4"
-    assert eight["TTS_PROMPT_CPU"] == "0" and eight["TTS_WEIGHT_QUANT"] == "int8"
+    assert eight["TTS_PROMPT_CPU"] == "0" and eight["TTS_WEIGHT_QUANT"] == "off"
     assert eight["TTS_SDPA"] == "auto" and eight["TTS_FULL_STEP_GRAPH"] == "1"
+    assert eight["TTS_CUDA_FP32_FAST_PATH"] == "1"
+    low = gpu_profile.PROFILES["tts-cuda126"]["env"]
+    assert low["TTS_CUDA_FP32_FAST_PATH"] == "1" and low["TTS_WEIGHT_QUANT"] == "off"
+    assert gpu_profile.PROFILES["tts-cuda128"]["env"]["TTS_CUDA_FP32_FAST_PATH"] == "0"
+    assert gpu_profile.PROFILES["tts-cpu"]["env"]["TTS_CUDA_FP32_FAST_PATH"] == "0"
 
 
 def test_apply_profiles_merges_env_and_preserves_other_lines(tmp_path):

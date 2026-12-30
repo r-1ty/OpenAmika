@@ -273,6 +273,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     default=env_bool("TTS_FULL_STEP_GRAPH") is not False,
                     help="capture the single-sentence token step (predict, sample, embedding, state update) in a "
                          "CUDA graph (also TTS_FULL_STEP_GRAPH=0 to disable)")
+    ap.add_argument("--cuda-fp32-fast-path", action=argparse.BooleanOptionalAction,
+                    default=env_bool("TTS_CUDA_FP32_FAST_PATH") is not False,
+                    help="on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer "
+                         "linears with FP32 head/BERT, fused batch-1 attention, residual+LayerNorm/ReLU, combined "
+                         "token graph, cuBLAS prefill); falls back when Triton is unavailable or the model is fp16 "
+                         "(also TTS_CUDA_FP32_FAST_PATH=0 to disable)")
     ap.add_argument("--threads", type=int, default=env_number("TTS_THREADS", int),
                     help="CPU threads for torch (torch.set_num_threads); default torch's own choice")
     ap.add_argument("--no-warmup", action="store_true")
@@ -764,11 +770,13 @@ def install_full_step_graph(min_tokens: int) -> str:
         return f"not installed ({type(e).__name__})"
     min_tokens = int(min_tokens)
 
-    def step_body(self: Any) -> None:
+    def step_body(self: Any, hidden: Any = None, noise: Any = None) -> None:
         # All eager PyTorch ops here are recorded only during capture; replay runs the captured kernels. Eager ops
         # are used rather than upstream's TorchScript sampler helpers because scripted calls are not capturable.
         decoder = self.decoder
-        logits = decoder.ar_predict_layer(self.xy_dec_buf[:1].squeeze(1))
+        if hidden is None:
+            hidden = self.xy_dec_buf[:1]
+        logits = decoder.ar_predict_layer(hidden.squeeze(1))
         floor = torch.zeros_like(logits, dtype=torch.bool)
         floor[:, -1] = self.step_buf[:1] < min_tokens
         logits = logits.masked_fill(floor, float("-inf"))
@@ -786,24 +794,30 @@ def install_full_step_graph(min_tokens: int) -> str:
         safe_temperature = torch.where(greedy, torch.ones_like(self.temperature_buf[:1]),
                                        self.temperature_buf[:1])
         logits = logits / safe_temperature.to(logits.dtype).unsqueeze(1).clamp_min(1e-5)
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-        k_index = (self.top_k_buf[:1].long() - 1).clamp(0, logits.size(1) - 1).unsqueeze(1)
-        pivot = torch.gather(sorted_logits, dim=1, index=k_index)
-        keep = sorted_logits >= pivot
+        # top_k is capped at 100 by the server, so only the best 100 candidates can ever be kept. Sorting that
+        # shortlist (and gathering sampler noise at those indices) is equivalent to sorting all 1025 vocabulary
+        # entries for any top_k/top_p, without the full-vocabulary sort/softmax/scatter kernels.
+        shortlist = 100
+        sorted_logits, sorted_indices = torch.topk(logits, shortlist, dim=1)
+        positions = torch.arange(shortlist, device=logits.device).unsqueeze(0)
+        keep = positions < self.top_k_buf[:1].long().unsqueeze(1)
         masked = torch.where(keep, sorted_logits, torch.full_like(sorted_logits, -float("Inf")))
         cum_probs = torch.cumsum(torch.softmax(masked, dim=-1), dim=-1)
         sorted_remove = cum_probs > self.top_p_buf[:1].unsqueeze(1)
         sorted_remove[:, 0] = False
         sorted_remove = sorted_remove | (~keep)
-        remove = torch.zeros_like(sorted_remove).scatter(dim=1, index=sorted_indices, src=sorted_remove)
-        logits = logits.masked_fill(remove, -float("Inf"))
+        masked = masked.masked_fill(sorted_remove, -float("Inf"))
         # Same distribution as upstream's apply_sampling, with the uniform noise filled outside the graph.
-        probs = torch.softmax(logits, dim=-1)
-        q = -torch.log(self._openamika_noise)
-        samples = torch.argmax(probs / q, dim=-1, keepdim=True).to(torch.int32)
-        greedy_samples = torch.argmax(logits, dim=-1, keepdim=True).to(torch.int32)
-        samples = torch.where(greedy.unsqueeze(1), greedy_samples, samples)
-        argmax_token = torch.argmax(logits, dim=-1)
+        probs = torch.softmax(masked, dim=-1)
+        if noise is None:
+            noise = self._openamika_noise[:1]
+        noise = torch.gather(noise, 1, sorted_indices)
+        q = -torch.log(noise)
+        sample_index = torch.argmax(probs / q, dim=-1, keepdim=True)
+        sampled = torch.gather(sorted_indices, 1, sample_index).to(torch.int32)
+        greedy_samples = sorted_indices[:, :1].to(torch.int32)
+        samples = torch.where(greedy.unsqueeze(1), greedy_samples, sampled)
+        argmax_token = sorted_indices[:, 0]
         eos = (argmax_token == decoder.EOS) | (samples.squeeze(1) == decoder.EOS)
         y_emb = decoder.ar_audio_embedding(samples.clamp_max_(decoder.vocab_size - 2))
         pos_offset = self.step_buf[:1] + self.prompt_len_buf[:1] + 1
@@ -836,6 +850,8 @@ def install_full_step_graph(min_tokens: int) -> str:
         device = runner.device
         runner._openamika_controls = torch.zeros(3, device=device, dtype=torch.int32)
         runner._openamika_noise = torch.rand((1, runner.decoder.vocab_size), device=device, dtype=runner.dtype)
+        runner._openamika_combined_graph = None
+        runner._openamika_step_graph = None
         names = ("xy_pos_buf", "xy_dec_buf", "input_pos_buf", "step_buf", "prompt_len_buf", "max_step_buf",
                  "completed_buf", "y_buf", "top_k_buf", "top_p_buf", "temperature_buf", "repetition_penalty_buf")
         snapshot = {name: getattr(runner, name)[0].clone() for name in names}
@@ -853,22 +869,54 @@ def install_full_step_graph(min_tokens: int) -> str:
             runner.top_p_buf[0] = 1.0
             runner.temperature_buf[0] = 1.0
             runner.repetition_penalty_buf[0] = 1.35
+            # One graph for both transformer forward and token step, so replay does not split a token across two
+            # graph launches and Python mask/forward hooks.  Fast Triton attention reads input_pos directly and does
+            # not need the shared bool mask; without it, update the mask in-graph before the forward.
+            attention_cls = type(runner.decoder.h.layers[0].attention)
+            fast_attention = bool(getattr(attention_cls, "_openamika_fast_attention", False))
+            mask = runner.extra_buffers["attn_mask"][:1]
+            positions = None if fast_attention else torch.arange(runner.decoder.max_seq_length, device=device)
+            kv1 = [(k[:1], v[:1]) for k, v in runner.kv_cache_buf]
+
+            def combined_body() -> None:
+                if not fast_attention:
+                    mask.copy_((positions[None, :] < runner.input_pos_buf[:1, None])[:, None, None, :])
+                hidden = runner.decoder.h(runner.xy_pos_buf[:1], runner.input_pos_buf[:1], kv1,
+                                          attn_mask=mask)
+                step_body(runner, hidden)
+
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.inference_mode(), torch.cuda.stream(stream):
                 for _ in range(3):
-                    step_body(runner)
+                    combined_body()
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.inference_mode(), torch.cuda.graph(graph):
-                step_body(runner)
+                combined_body()
             torch.cuda.synchronize()
-            runner._openamika_step_graph = graph
-            runner._openamika_forward_graph = runner.graph_cache[1]
+            runner._openamika_combined_graph = graph
         except Exception as e:  # noqa: BLE001
-            runner._openamika_step_graph = None
-            LOG.warning("full-step GPT CUDA graph capture failed; using upstream's token loop: %s: %s",
+            runner._openamika_combined_graph = None
+            LOG.warning("combined GPT CUDA graph capture failed (%s: %s); trying step-only capture",
                         type(e).__name__, e)
+            try:
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.inference_mode(), torch.cuda.stream(stream):
+                    for _ in range(3):
+                        step_body(runner)
+                torch.cuda.current_stream().wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.inference_mode(), torch.cuda.graph(graph):
+                    step_body(runner)
+                torch.cuda.synchronize()
+                runner._openamika_step_graph = graph
+                runner._openamika_forward_graph = runner.graph_cache[1]
+            except Exception as e2:  # noqa: BLE001
+                runner._openamika_step_graph = None
+                LOG.warning("full-step GPT CUDA graph capture failed; using upstream's token loop: %s: %s",
+                            type(e2).__name__, e2)
         finally:
             with torch.no_grad():
                 for name, saved in snapshot.items():
@@ -881,21 +929,25 @@ def install_full_step_graph(min_tokens: int) -> str:
 
     def patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
-        self._openamika_step_graph = None
         capture_step_graph(self)
 
     original_decode_step = ar_runner.ModelRunner.decode_step
 
     def patched_decode_step(self: Any) -> list[Any]:
+        combined = getattr(self, "_openamika_combined_graph", None)
         graph = getattr(self, "_openamika_step_graph", None)
-        if (graph is not None and self._should_use_graph() and len(self.bound_sessions) == 1
-                and not self.waiting_bind):
+        if ((combined is not None or graph is not None) and self._should_use_graph()
+                and len(self.bound_sessions) == 1 and not self.waiting_bind):
             session = self.bound_sessions[0]
             if self.session_slots.get(session.id) == [0] and session.step_count > 0:
-                self.decoder.pre_forward_slots_hook([0], self)   # updates the static attention mask buffer
-                self._openamika_forward_graph.replay()            # transformer forward (upstream's graph)
-                self._openamika_noise.uniform_()                  # fresh uniform noise for the sampler inside the graph
-                graph.replay()                                    # predict + sample + embed + state update
+                if combined is not None:
+                    self._openamika_noise.uniform_()   # fresh sampler noise before the captured forward+step
+                    combined.replay()
+                else:
+                    self.decoder.pre_forward_slots_hook([0], self)   # updates the static attention mask buffer
+                    self._openamika_forward_graph.replay()            # transformer forward (upstream's graph)
+                    self._openamika_noise.uniform_()                  # fresh uniform noise for the sampler inside the graph
+                    graph.replay()                                    # predict + sample + embed + state update
                 done, new_step, _token = self._openamika_controls.tolist()
                 session.output_lengths = [int(new_step)]
                 session.step_count = int(new_step)
@@ -914,6 +966,34 @@ def install_full_step_graph(min_tokens: int) -> str:
     ar_runner.ModelRunner.decode_step = patched_decode_step
     ar_runner.ModelRunner._openamika_full_step = True
     return "installed"
+
+
+def install_cuda_fp32_fast_path(fused_norm: bool = True) -> str:
+    """Hook the AR ModelRunner so its separate decoder gets the fused CUDA FP32 fast path before CUDA-graph capture.
+
+    The accelerated decoder is loaded by AccelInference from the checkpoint, not from ``tts.t2s_model``, so this
+    replaces its ``nn.Linear`` layers and attention call directly at ModelRunner construction. Returns a note for
+    /api/health; any import/preparation failure leaves upstream's modules untouched.
+    """
+    try:
+        if str(ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(ENGINE_DIR))
+        import triton_kernels as tk
+        if not tk.available():
+            err = tk._TRITON_IMPORT_ERROR
+            return f"not available ({type(err).__name__}: {err})" if err else "not available"
+        from GPT_SoVITS.Accel.PyTorch.AR import runner as ar_runner
+        if getattr(ar_runner.ModelRunner, "_openamika_triton", False):
+            return getattr(ar_runner.ModelRunner, "_openamika_prepared_note", "installed")
+        previous_init = ar_runner.ModelRunner.__init__
+        ar_runner.ModelRunner.__init__ = tk.install_model_hook(previous_init, ar_runner.ModelRunner,
+                                                               fused_norm=fused_norm)
+        ar_runner.ModelRunner._openamika_triton = True
+        ar_runner.ModelRunner._openamika_prepared_note = None
+        return "installed"
+    except Exception as e:  # noqa: BLE001
+        LOG.warning("CUDA FP32 fast path is unavailable (%s: %s); using upstream modules", type(e).__name__, e)
+        return f"not installed ({type(e).__name__})"
 
 
 def install_ref_limit(max_s: float) -> tuple[float, str]:
@@ -1277,6 +1357,9 @@ class VoiceEngine:
         # upstream's plain GPT loop (CPU, MPS) has the floor already; importing its CUDA-graph package on those would
         # only change torch's global thread / precision settings
         self.notes["eos_floor"] = install_eos_floor(MIN_GPT_TOKENS) if self.device.startswith("cuda") else "built in"
+        use_fast_path = getattr(self.args, "cuda_fp32_fast_path", True) is not False and not self.half
+        self.notes["cuda_fp32_fast_path"] = (install_cuda_fp32_fast_path(fused_norm=True)
+                                             if self.device.startswith("cuda") and use_fast_path else "off")
         use_full_step = getattr(self.args, "full_step_graph", True) is not False
         self.notes["full_step_graph"] = (install_full_step_graph(MIN_GPT_TOKENS)
                                          if self.device.startswith("cuda") and use_full_step else "off")
@@ -1333,6 +1416,7 @@ class VoiceEngine:
                 else:
                     self.tts.init_t2s_weights(str(sp.gpt_path))
                     self.tts.init_vits_weights(str(sovits))
+                self._freeze_vits_weight_norm(self.tts)
                 if staged:
                     self._stage_models_on_gpu(self.tts)
             except Exception:
@@ -1349,6 +1433,20 @@ class VoiceEngine:
         self._refs.clear()
         self._sv_embedding_cache.clear()
         LOG.info("loaded speaker %s in %.1f s (%s)", sp.id, time.perf_counter() - t0, self.model_version)
+
+    @staticmethod
+    def _freeze_vits_weight_norm(tts: Any) -> None:
+        """Materialize SoVITS's weight-norm convs once at load instead of recomputing them on every request."""
+        model = getattr(tts, "vits_model", None)
+        dec = getattr(model, "dec", None)
+        remove = getattr(dec, "remove_weight_norm", None)
+        if not callable(remove):
+            return
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                remove()
+        except Exception as e:  # noqa: BLE001
+            LOG.debug("could not freeze SoVITS weight norm: %s", e)
 
     def _stage_models_on_gpu(self, tts: Any) -> None:
         """Quantize core weights while they are on the CPU, then move the chosen models to the CUDA device."""

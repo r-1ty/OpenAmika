@@ -144,7 +144,8 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--weight-quant` | `off` | core GPT/SoVITS weight storage `off`, `half` or `int8`, keeping FP32 compute (needs `--no-half`; also `TTS_WEIGHT_QUANT`) |
 | `--weight-quant-scope` | `all` | which core models to compress: `all`, `gpt` or `sovits` (also `TTS_WEIGHT_QUANT_SCOPE`) |
 | `--sdpa` | `auto` | attention backend: `auto` selects `math` on pre-Turing CUDA (Pascal/Volta), where PyTorch's default CUTLASS sm50 fallback is slow, and `default` on Turing+; `math` or `default` force one (also `TTS_SDPA`) |
-| `--full-step-graph` / `--no-full-step-graph` | on | for single-sentence (batch 1) synthesis, capture GPT prediction, sampling, audio embedding and state update in a CUDA graph in addition to upstream's transformer-forward graph; multi-sentence batches use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
+| `--full-step-graph` / `--no-full-step-graph` | on | for single-sentence (batch 1) synthesis, capture the transformer forward, prediction, sampling, audio embedding and state update together in one CUDA graph; multi-sentence batches use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
+| `--cuda-fp32-fast-path` / `--no-cuda-fp32-fast-path` | on | on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer linears with FP32 head/BERT, fused batch-1 attention, residual+LayerNorm/ReLU, combined token graph, cuBLAS prefill; Triton kernels); falls back automatically when Triton is unavailable or the model is fp16 (also `TTS_CUDA_FP32_FAST_PATH=0` disables it) |
 | `--prompt-cpu` / `--no-prompt-cpu` | off | load on CPU and keep BERT/HuBERT on CPU, moving GPT/SoVITS/SV to the GPU: saves about 1.5 GB of VRAM but makes first use of an emotion and Chinese/Japanese target text slower (also `TTS_PROMPT_CPU=1`) |
 | `--threads` | torch default | CPU threads (`torch.set_num_threads`; also `TTS_THREADS`) |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
@@ -153,23 +154,29 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 
 For deployment, these flags also have environment defaults: `TTS_DEVICE`, `TTS_HALF` (1/0), `TTS_BATCH_SIZE`,
 `TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_WEIGHT_QUANT`,
-`TTS_WEIGHT_QUANT_SCOPE`, `TTS_SDPA`, `TTS_FULL_STEP_GRAPH`, `TTS_PROMPT_CPU`, `TTS_THREADS`, `TTS_REF_MAX_S`,
-`TTS_PORT` and `TTS_HOST`. Command-line
+`TTS_WEIGHT_QUANT_SCOPE`, `TTS_SDPA`, `TTS_FULL_STEP_GRAPH`, `TTS_CUDA_FP32_FAST_PATH`, `TTS_PROMPT_CPU`,
+`TTS_THREADS`, `TTS_REF_MAX_S`, `TTS_PORT` and `TTS_HOST`. Command-line
 flags override the environment; the effective tuning values are reported by `/api/health`.
 
-`--weight-quant` keeps FP32 compute and compresses the stored core weights (quantized on the CPU before the model
-moves to the GPU); it changes the waveform slightly, so compare output if the voice must stay identical, and leave
-`TTS_WEIGHT_QUANT=off` otherwise. VITS weight normalization is materialized before the weights are copied (its hooks
-otherwise apply the normalised weight only at forward time). `--prompt-cpu` is for cards without room for the prompt
-encoders next to the core models: it makes the first use of an emotion and Chinese/Japanese target text slower, so it
-stays off where VRAM allows. On Pascal the GPT attention was the largest single CUDA cost: PyTorch's default
-memory-efficient SDPA fallback (`fmha_cutlassF_f32_...sm50`) took about 45% of GPU kernel time; `--sdpa math` uses
-cuBLAS GEMMs + softmax instead and gave ~22% lower GPT time on a GTX 1080. `auto` turns this on for pre-Turing cards
-only, since Turing and newer have faster attention kernels. Capturing the rest of the token step
-(`--full-step-graph`) then removes most of the per-token Python launch/synchronization work on single-sentence
-requests, cutting the warmed 3.12 s neutral clip on a GTX 1080 from 0.68 s to 0.53 s (GPT 0.39 s + SoVITS 0.04 s;
-RTF 0.17). The captured sampler fills its uniform noise outside the graph and uses a GPU-only fused top-k/top-p pass
-equivalent to upstream's sampler; if capture fails the server logs it and stays on upstream's token loop.
+`--weight-quant` keeps FP32 compute and compresses the stored legacy `t2s_model` and SoVITS weights (quantized on
+the CPU before the model moves to the GPU). It mainly saves VRAM; after the math SDPA and full-step graphs, it did
+not measurably change throughput on a GTX 1080 (per-audio-second RTF was the same), and it changes the waveform
+slightly, so profiles leave it off unless VRAM is tight. VITS weight normalization is materialized at load (the
+hooks otherwise recompute normalized conv weights every request). `--prompt-cpu` is for cards without room for the
+prompt encoders next to the core models: it makes the first use of an emotion and Chinese/Japanese target text
+slower, so it stays off where VRAM allows.
+
+On Pascal the GPT decoder dominates single-sentence latency, and its cost is spread over thousands of tiny kernels
+(about 58,000 per 3 s clip; the decoder's AR model is loaded separately from the legacy `t2s_model`, so
+`--weight-quant` did not touch it). `--sdpa math` (automatic on pre-Turing cards) first replaced PyTorch's slow
+CUTLASS sm50 SDPA fallback with cuBLAS GEMMs. `--full-step-graph` then captures the single-sentence forward +
+prediction + sampling + embeddings + state update in one CUDA graph. `--cuda-fp32-fast-path` replaces the AR decoder's
+transformer linears with fused per-row INT8 weight-only GEMV kernels (keeping the small vocab head and BERT
+projection in FP32), fuses the batch-1 attention (KV write, QK, online softmax, PV), fuses residual adds,
+LayerNorm and ReLU, fuses the sampler's top-k/top-p over the 100 highest-logit candidates, and uses one
+dequantize+cuBLAS GEMM for prefill. Triton 3.5 works on Pascal `sm_61`; on a GTX 1080 this cut a warmed 3.52 s
+English clip from 0.99 s on the pre-change service (RTF 0.28) to 0.27 s (RTF 0.08). If Triton is unavailable or a
+capture fails, the server logs it and falls back to upstream's modules/loop.
 
 Start-up loads the models and runs four short warm-up lines (English, Chinese, Japanese, and English with a kana
 word, which loads the language splitter); `/ping` answers `503 loading` until then and `ok` afterwards, which is
