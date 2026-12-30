@@ -67,15 +67,30 @@ PROFILES: dict[str, dict] = {
         "env": {
             "TTS_DEVICE": "cuda:0", "TTS_HALF": "1", "TTS_BATCH_SIZE": "4",
             "TTS_CUDA_GRAPH": "1", "TTS_THREADS": "",
+            "TTS_PROMPT_CPU": "0", "TTS_SDPA": "auto", "TTS_FULL_STEP_GRAPH": "1",
+            "TTS_WEIGHT_QUANT": "off", "TTS_WEIGHT_QUANT_SCOPE": "all",
+        },
+    },
+    "tts-cuda126-8g": {
+        "service": "tts", "extra": "cu126",
+        "hardware": "NVIDIA Maxwell / Pascal / Volta with 8 GB+ (GTX 1070/1080, P100; driver R560-R580)",
+        "summary": "GPT-SoVITS CUDA 12.6 fp32, batch 4, core quantized (measured on GTX 1080)",
+        "env": {
+            "TTS_DEVICE": "cuda:0", "TTS_HALF": "0", "TTS_BATCH_SIZE": "4",
+            "TTS_CUDA_GRAPH": "1", "TTS_THREADS": "",
+            "TTS_PROMPT_CPU": "0", "TTS_SDPA": "auto", "TTS_FULL_STEP_GRAPH": "1",
+            "TTS_WEIGHT_QUANT": "int8", "TTS_WEIGHT_QUANT_SCOPE": "all",
         },
     },
     "tts-cuda126": {
         "service": "tts", "extra": "cu126",
-        "hardware": "NVIDIA Maxwell / Pascal / Volta (GTX 9xx/10xx; driver R560-R580)",
-        "summary": "GPT-SoVITS on legacy CUDA 12.6 wheels; fp32 (Pascal fp16 is slow), batch 2",
+        "hardware": "NVIDIA Maxwell / Pascal / Volta with under 8 GB (driver R560-R580)",
+        "summary": "GPT-SoVITS CUDA 12.6 fp32, batch 1, prompt encoders on CPU (fits 3 GB cards)",
         "env": {
-            "TTS_DEVICE": "cuda:0", "TTS_HALF": "0", "TTS_BATCH_SIZE": "2",
+            "TTS_DEVICE": "cuda:0", "TTS_HALF": "0", "TTS_BATCH_SIZE": "1",
             "TTS_CUDA_GRAPH": "1", "TTS_THREADS": "",
+            "TTS_PROMPT_CPU": "1", "TTS_SDPA": "auto", "TTS_FULL_STEP_GRAPH": "1",
+            "TTS_WEIGHT_QUANT": "off", "TTS_WEIGHT_QUANT_SCOPE": "all",
         },
     },
     "tts-cpu": {
@@ -85,6 +100,8 @@ PROFILES: dict[str, dict] = {
         "env": {
             "TTS_DEVICE": "cpu", "TTS_HALF": "0", "TTS_BATCH_SIZE": "1",
             "TTS_CUDA_GRAPH": "0", "TTS_THREADS": str(max(1, (os.cpu_count() or 2) // 2)),
+            "TTS_PROMPT_CPU": "0", "TTS_SDPA": "auto", "TTS_FULL_STEP_GRAPH": "0",
+            "TTS_WEIGHT_QUANT": "off", "TTS_WEIGHT_QUANT_SCOPE": "all",
         },
     },
 }
@@ -132,11 +149,14 @@ def sync_commands(names: list[str]) -> list[str]:
     return out
 
 
-def recommend(nvidia_cap: float | None, vulkan_gpu: bool) -> tuple[str, str]:
+def recommend(nvidia_cap: float | None, vulkan_gpu: bool,
+              nvidia_memory_gb: float | None = None) -> tuple[str, str]:
     if nvidia_cap is not None:
         if nvidia_cap >= 7.0:
             return "stt-cuda128", "tts-cuda128"
         if nvidia_cap >= 6.0:
+            if nvidia_memory_gb is not None and nvidia_memory_gb >= 7.5:
+                return "stt-cuda126", "tts-cuda126-8g"
             return "stt-cuda126", "tts-cuda126"
         return "stt-cpu", "tts-cpu"
     if vulkan_gpu:
@@ -144,22 +164,36 @@ def recommend(nvidia_cap: float | None, vulkan_gpu: bool) -> tuple[str, str]:
     return "stt-cpu", "tts-cpu"
 
 
-def detect_nvidia_cap() -> float | None:
+def _nvidia_query(field: str) -> list[str]:
     if not shutil.which("nvidia-smi"):
-        return None
+        return []
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            ["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    for line in result.stdout.splitlines():
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def detect_nvidia_cap() -> float | None:
+    for line in _nvidia_query("compute_cap"):
         try:
-            return float(line.strip())
+            return float(line)
         except ValueError:
             continue
     return None
+
+
+def detect_nvidia_memory_gb() -> float | None:
+    values = []
+    for line in _nvidia_query("memory.total"):
+        try:
+            values.append(float(line))
+        except ValueError:
+            continue
+    return max(values) / 1024.0 if values else None
 
 
 def detect_vulkan_gpu() -> bool:
@@ -213,13 +247,15 @@ def main(argv=None) -> int:
         return 0
     if args.command == "detect":
         cap = args.compute_cap
+        memory_gb = None
         vulkan = False
-        if cap is None and not args.no_detect:
-            cap = detect_nvidia_cap()
         if not args.no_detect:
+            if cap is None:
+                cap = detect_nvidia_cap()
+            memory_gb = detect_nvidia_memory_gb()
             vulkan = detect_vulkan_gpu()
-        stt_name, tts_name = recommend(cap, vulkan)
-        print(f"detected: nvidia_compute_cap={cap} vulkan_gpu={vulkan}")
+        stt_name, tts_name = recommend(cap, vulkan, memory_gb)
+        print(f"detected: nvidia_compute_cap={cap} nvidia_memory_gb={memory_gb} vulkan_gpu={vulkan}")
         print(f"recommended: {stt_name} {tts_name}")
         for cmd in sync_commands([stt_name, tts_name]):
             print(f"  {cmd}")

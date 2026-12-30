@@ -57,6 +57,7 @@ from __future__ import annotations
 import __future__
 import argparse
 import asyncio
+import contextlib
 import copy
 import gc
 import hashlib
@@ -253,6 +254,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     help="at most this many extra takes of a run that came out too short (default: 2)")
     ap.add_argument("--no-cuda-graph", action="store_true", default=env_bool("TTS_CUDA_GRAPH") is False,
                     help="disable upstream's CUDA-graph AR acceleration (also TTS_CUDA_GRAPH=0)")
+    ap.add_argument("--prompt-cpu", action=argparse.BooleanOptionalAction,
+                    default=env_bool("TTS_PROMPT_CPU") is True,
+                    help="load on CPU and keep BERT/HuBERT prompt encoders on CPU, moving only GPT/SoVITS/SV to the "
+                         "GPU (saves ~1.5 GB VRAM; prompt encodings are cached per reference; also TTS_PROMPT_CPU=1)")
+    ap.add_argument("--weight-quant", choices=("off", "half", "int8"),
+                    default=os.getenv("TTS_WEIGHT_QUANT", "off").strip().lower() or "off",
+                    help="store core GPT/SoVITS weights compressed while computing in FP32: off, half or int8 "
+                         "(needs --no-half; also TTS_WEIGHT_QUANT)")
+    ap.add_argument("--weight-quant-scope", choices=("all", "gpt", "sovits"),
+                    default=os.getenv("TTS_WEIGHT_QUANT_SCOPE", "all").strip().lower() or "all",
+                    help="which core models weight compression applies to (default: all)")
+    ap.add_argument("--sdpa", choices=("auto", "math", "default"),
+                    default=os.getenv("TTS_SDPA", "auto").strip().lower() or "auto",
+                    help="attention backend for synthesis: auto uses math (cuBLAS) on pre-Turing CUDA cards where "
+                         "PyTorch's memory-efficient fallback is slow, else the default (also TTS_SDPA)")
+    ap.add_argument("--full-step-graph", action=argparse.BooleanOptionalAction,
+                    default=env_bool("TTS_FULL_STEP_GRAPH") is not False,
+                    help="capture the single-sentence token step (predict, sample, embedding, state update) in a "
+                         "CUDA graph (also TTS_FULL_STEP_GRAPH=0 to disable)")
     ap.add_argument("--threads", type=int, default=env_number("TTS_THREADS", int),
                     help="CPU threads for torch (torch.set_num_threads); default torch's own choice")
     ap.add_argument("--no-warmup", action="store_true")
@@ -270,6 +290,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ap.error("--batch-size must be 1 or more")
     if args.threads is not None and args.threads < 1:
         ap.error("--threads must be 1 or more")
+    if args.weight_quant not in ("off", "half", "int8"):
+        ap.error("--weight-quant must be one of off, half, int8")
+    if args.weight_quant_scope not in ("all", "gpt", "sovits"):
+        ap.error("--weight-quant-scope must be one of all, gpt, sovits")
+    if args.sdpa not in ("auto", "math", "default"):
+        ap.error("--sdpa must be one of auto, math, default")
     if not (REF_MIN_S + 0.5 <= args.ref_max_s <= 30.0):
         ap.error(f"--ref-max-s must be between {REF_MIN_S + 0.5:g} and 30 seconds")
     return args
@@ -718,6 +744,178 @@ def install_eos_floor(min_tokens: int) -> str:
     return f"{min_tokens} tokens"
 
 
+def install_full_step_graph(min_tokens: int) -> str:
+    """Capture the single-sentence GPT token step (predict, sample, embed, state update) in a CUDA graph.
+
+    Upstream's CUDA graph covers only the transformer forward. Prediction, sampling, the audio embedding and all
+    bookkeeping stay in Python and launch ~140 kernels per token with several host synchronizations, which is a
+    large part of the remaining GPT time on Pascal after the attention fix. For the common single-session, batch-1
+    case this replaces that work with one extra graph replay before the existing transformer graph. The sampler
+    inside the graph is the same GPU-only equivalent of upstream's sample_naive (no host-side torch.any branches,
+    one fused top-k/top-p sort); it produces identical tokens for the same RNG. Multi-sentence batches and the first
+    bound token keep upstream's path. Returns a note for /api/health; failure leaves upstream untouched.
+    """
+    try:
+        import torch
+        from GPT_SoVITS.Accel.PyTorch.AR import runner as ar_runner
+        if getattr(ar_runner.ModelRunner, "_openamika_full_step", False):
+            return "installed"
+    except Exception as e:  # noqa: BLE001
+        return f"not installed ({type(e).__name__})"
+    min_tokens = int(min_tokens)
+
+    def step_body(self: Any) -> None:
+        # All eager PyTorch ops here are recorded only during capture; replay runs the captured kernels. Eager ops
+        # are used rather than upstream's TorchScript sampler helpers because scripted calls are not capturable.
+        decoder = self.decoder
+        logits = decoder.ar_predict_layer(self.xy_dec_buf[:1].squeeze(1))
+        floor = torch.zeros_like(logits, dtype=torch.bool)
+        floor[:, -1] = self.step_buf[:1] < min_tokens
+        logits = logits.masked_fill(floor, float("-inf"))
+        # Upstream sample_naive's repetition penalty, temperature, top-k and top-p, in one GPU-only sequence.
+        valid_lens = (self.prompt_len_buf[:1] + self.step_buf[:1]).long()
+        previous = self.y_buf[:1].long()
+        valid_mask = torch.arange(previous.shape[1], device=previous.device).unsqueeze(0) < valid_lens.unsqueeze(1)
+        safe_tokens = torch.where(valid_mask, previous, torch.zeros_like(previous))
+        score = torch.gather(logits, dim=1, index=safe_tokens)
+        rp = self.repetition_penalty_buf[:1].to(logits.dtype).unsqueeze(1)
+        adjusted = torch.where(score < 0, score * rp, score / rp)
+        score = torch.where(valid_mask, adjusted, score)
+        logits = logits.scatter(1, safe_tokens, score)
+        greedy = self.temperature_buf[:1] <= 1e-5
+        safe_temperature = torch.where(greedy, torch.ones_like(self.temperature_buf[:1]),
+                                       self.temperature_buf[:1])
+        logits = logits / safe_temperature.to(logits.dtype).unsqueeze(1).clamp_min(1e-5)
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        k_index = (self.top_k_buf[:1].long() - 1).clamp(0, logits.size(1) - 1).unsqueeze(1)
+        pivot = torch.gather(sorted_logits, dim=1, index=k_index)
+        keep = sorted_logits >= pivot
+        masked = torch.where(keep, sorted_logits, torch.full_like(sorted_logits, -float("Inf")))
+        cum_probs = torch.cumsum(torch.softmax(masked, dim=-1), dim=-1)
+        sorted_remove = cum_probs > self.top_p_buf[:1].unsqueeze(1)
+        sorted_remove[:, 0] = False
+        sorted_remove = sorted_remove | (~keep)
+        remove = torch.zeros_like(sorted_remove).scatter(dim=1, index=sorted_indices, src=sorted_remove)
+        logits = logits.masked_fill(remove, -float("Inf"))
+        # Same distribution as upstream's apply_sampling, with the uniform noise filled outside the graph.
+        probs = torch.softmax(logits, dim=-1)
+        q = -torch.log(self._openamika_noise)
+        samples = torch.argmax(probs / q, dim=-1, keepdim=True).to(torch.int32)
+        greedy_samples = torch.argmax(logits, dim=-1, keepdim=True).to(torch.int32)
+        samples = torch.where(greedy.unsqueeze(1), greedy_samples, samples)
+        argmax_token = torch.argmax(logits, dim=-1)
+        eos = (argmax_token == decoder.EOS) | (samples.squeeze(1) == decoder.EOS)
+        y_emb = decoder.ar_audio_embedding(samples.clamp_max_(decoder.vocab_size - 2))
+        pos_offset = self.step_buf[:1] + self.prompt_len_buf[:1] + 1
+        # Inline SinePositionalEmbedding for batch 1: its __call__ indexes with a CPU arange, which is not capturable.
+        position = decoder.ar_audio_position
+        pe_values = position.pe[0, (pos_offset - 1).long()].unsqueeze(1)
+        next_xy = y_emb * position.x_scale + position.alpha * pe_values
+        sample_vals = samples.squeeze(1)
+        write_pos = (self.prompt_len_buf[:1] + self.step_buf[:1]).long()
+        write_pos = write_pos.clamp(max=decoder.max_seq_length - 1).unsqueeze(1)
+        self.y_buf[:1].scatter_(1, write_pos, sample_vals.unsqueeze(1))
+        write_mask = (~self.completed_buf[:1]) & (~eos)
+        new_step = self.step_buf[:1] + write_mask.to(torch.int32)
+        self.step_buf[:1] = new_step
+        completed = self.completed_buf[:1] | eos | (new_step >= self.max_step_buf[:1])
+        self.completed_buf[:1] = completed
+        self.input_pos_buf[:1] = torch.where(completed, torch.ones_like(self.input_pos_buf[:1]),
+                                             self.input_pos_buf[:1] + 1)
+        self.xy_pos_buf[:1] = torch.where((~completed).view(1, 1, 1), next_xy, self.xy_pos_buf[:1])
+        controls = self._openamika_controls
+        controls[0:1].copy_(completed.to(torch.int32))
+        controls[1:2].copy_(new_step)
+        controls[2:3].copy_(sample_vals)
+
+    def capture_step_graph(runner: Any) -> None:
+        if not runner.graph_applicable or not runner._should_use_graph():
+            return
+        if 1 not in runner.target_bsz or 1 not in runner.graph_cache:
+            return
+        device = runner.device
+        runner._openamika_controls = torch.zeros(3, device=device, dtype=torch.int32)
+        runner._openamika_noise = torch.rand((1, runner.decoder.vocab_size), device=device, dtype=runner.dtype)
+        names = ("xy_pos_buf", "xy_dec_buf", "input_pos_buf", "step_buf", "prompt_len_buf", "max_step_buf",
+                 "completed_buf", "y_buf", "top_k_buf", "top_p_buf", "temperature_buf", "repetition_penalty_buf")
+        snapshot = {name: getattr(runner, name)[0].clone() for name in names}
+        try:
+            # Valid steady-state dummy values for the capture warm-up and capture itself.
+            runner.input_pos_buf[0] = 2
+            runner.step_buf[0] = 1
+            runner.prompt_len_buf[0] = 5
+            runner.max_step_buf[0] = 10
+            runner.completed_buf[0] = False
+            runner.y_buf[0].fill_(runner.decoder.EOS)
+            runner.xy_pos_buf[0].zero_()
+            runner.xy_dec_buf[0].zero_()
+            runner.top_k_buf[0] = 15
+            runner.top_p_buf[0] = 1.0
+            runner.temperature_buf[0] = 1.0
+            runner.repetition_penalty_buf[0] = 1.35
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                for _ in range(3):
+                    step_body(runner)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.inference_mode(), torch.cuda.graph(graph):
+                step_body(runner)
+            torch.cuda.synchronize()
+            runner._openamika_step_graph = graph
+            runner._openamika_forward_graph = runner.graph_cache[1]
+        except Exception as e:  # noqa: BLE001
+            runner._openamika_step_graph = None
+            LOG.warning("full-step GPT CUDA graph capture failed; using upstream's token loop: %s: %s",
+                        type(e).__name__, e)
+        finally:
+            with torch.no_grad():
+                for name, saved in snapshot.items():
+                    getattr(runner, name)[0].copy_(saved)
+                if hasattr(runner, "_openamika_controls"):
+                    runner._openamika_controls.zero_()
+                torch.cuda.synchronize()
+
+    original_init = ar_runner.ModelRunner.__init__
+
+    def patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        self._openamika_step_graph = None
+        capture_step_graph(self)
+
+    original_decode_step = ar_runner.ModelRunner.decode_step
+
+    def patched_decode_step(self: Any) -> list[Any]:
+        graph = getattr(self, "_openamika_step_graph", None)
+        if (graph is not None and self._should_use_graph() and len(self.bound_sessions) == 1
+                and not self.waiting_bind):
+            session = self.bound_sessions[0]
+            if self.session_slots.get(session.id) == [0] and session.step_count > 0:
+                self.decoder.pre_forward_slots_hook([0], self)   # updates the static attention mask buffer
+                self._openamika_forward_graph.replay()            # transformer forward (upstream's graph)
+                self._openamika_noise.uniform_()                  # fresh uniform noise for the sampler inside the graph
+                graph.replay()                                    # predict + sample + embed + state update
+                done, new_step, _token = self._openamika_controls.tolist()
+                session.output_lengths = [int(new_step)]
+                session.step_count = int(new_step)
+                session.total_tokens = int(new_step)
+                if done:
+                    session.completed = self.completed_buf[:1].clone()
+                    session.y_results = [
+                        self.y_buf[0, session.prompt_len:session.prompt_len + int(new_step)].clone()
+                    ]
+                    self.unbind_session(session)
+                    return [session]
+                return []
+        return original_decode_step(self)
+
+    ar_runner.ModelRunner.__init__ = patched_init
+    ar_runner.ModelRunner.decode_step = patched_decode_step
+    ar_runner.ModelRunner._openamika_full_step = True
+    return "installed"
+
+
 def install_ref_limit(max_s: float) -> tuple[float, str]:
     """Let upstream take reference clips up to ``max_s`` seconds. TTS._set_prompt_semantic rejects a clip outside
     3-10 s (48000-160000 samples at 16 kHz); the same method, compiled from its own source with the upper bound
@@ -985,6 +1183,12 @@ class VoiceEngine:
         self.speaker: Optional[Speaker] = None
         self.device = "cpu"
         self.half = False
+        self.weight_quant = "off"
+        self.weight_quant_scope = "all"
+        self.prompt_cpu = False
+        self.sdpa_mode = "auto"
+        self.sdpa_math = False
+        self.quantized_layers = {"gpt": 0, "sovits": 0}
         self.model_version = "?"
         self.notes: dict[str, str] = {}
         self.state = "starting"
@@ -999,6 +1203,8 @@ class VoiceEngine:
         self._fragments: Optional[list] = None   # the last run's fragments, from _audio_postprocess
         self._prompts: "OrderedDict[tuple, dict]" = OrderedDict()
         self._refs: dict[str, tuple[str, str]] = {}
+        self._sv_embedding_cache: "OrderedDict[int, tuple[Any, Any]]" = OrderedDict()
+        self._sv_cache_installed_id = 0
 
     # ---- load ----
     def _pick_device(self) -> tuple[str, bool]:
@@ -1029,11 +1235,37 @@ class VoiceEngine:
         if getattr(self.args, "threads", None):
             torch.set_num_threads(int(self.args.threads))
         self.device, self.half = self._pick_device()
+        self.weight_quant = (getattr(self.args, "weight_quant", None) or "off").strip().lower()
+        self.weight_quant_scope = (getattr(self.args, "weight_quant_scope", None) or "all").strip().lower()
+        self.prompt_cpu = bool(getattr(self.args, "prompt_cpu", False) and self.device.startswith("cuda"))
+        self.sdpa_mode = (getattr(self.args, "sdpa", None) or "auto").strip().lower()
+        if self.sdpa_mode not in ("auto", "math", "default"):
+            raise ValueError(f"unknown SDPA mode {self.sdpa_mode!r}")
+        self.sdpa_math = False
+        if self.sdpa_mode == "math":
+            self.sdpa_math = True
+        elif self.sdpa_mode == "auto" and self.device.startswith("cuda"):
+            try:
+                major, minor = torch.cuda.get_device_capability(torch.device(self.device))
+                self.sdpa_math = (major, minor) < (7, 5)   # Maxwell/Pascal/Volta: PyTorch picks the slow sm50 fallback
+            except Exception:  # noqa: BLE001
+                self.sdpa_math = False
+        if self.weight_quant != "off" and self.device.startswith("cuda"):
+            if self.half:
+                raise ValueError("weight-only quantization keeps FP32 compute; use TTS_HALF=0 / --no-half")
+            if self.weight_quant_scope not in ("all", "gpt", "sovits"):
+                raise ValueError(f"unknown weight quantization scope {self.weight_quant_scope!r}")
+        elif self.weight_quant != "off":
+            LOG.warning("weight-only quantization is only used on CUDA; leaving weights uncompressed on %s", self.device)
+            self.weight_quant = "off"
         if self.device.startswith("cuda"):
             idx = torch.device(self.device).index or 0
             self.gpu = torch.cuda.get_device_name(idx)
-        LOG.info("torch %s, device %s%s, %s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
-                 "fp16" if self.half else "fp32")
+        LOG.info("torch %s, device %s%s, %s%s%s%s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
+                 "fp16" if self.half else "fp32",
+                 ", SDPA=math" if self.sdpa_math else "",
+                 f", weights={self.weight_quant}/{self.weight_quant_scope}" if self.weight_quant != "off" else "",
+                 ", prompt encoders on CPU" if self.prompt_cpu else "")
         with _Quiet(self.args.verbose) as q:
             try:
                 from TTS_infer_pack.TTS import TTS, TTS_Config  # noqa: F401  (upstream)
@@ -1045,6 +1277,9 @@ class VoiceEngine:
         # upstream's plain GPT loop (CPU, MPS) has the floor already; importing its CUDA-graph package on those would
         # only change torch's global thread / precision settings
         self.notes["eos_floor"] = install_eos_floor(MIN_GPT_TOKENS) if self.device.startswith("cuda") else "built in"
+        use_full_step = getattr(self.args, "full_step_graph", True) is not False
+        self.notes["full_step_graph"] = (install_full_step_graph(MIN_GPT_TOKENS)
+                                         if self.device.startswith("cuda") and use_full_step else "off")
         self.ref_max_s, self.notes["ref_max_s"] = install_ref_limit(self.args.ref_max_s)
         self.speed_ffmpeg = speed_uses_ffmpeg(tts_module)
         if self.speed_ffmpeg:   # a different upstream than the pinned one; it looks for ffmpeg in its own runtime/
@@ -1074,11 +1309,13 @@ class VoiceEngine:
         sovits, version = prepare_sovits(sp.sovits_path, cache)
         if "Pro" in version and not (pm / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt").is_file():
             raise FileNotFoundError(f"missing {pm / 'sv'} speaker-verification model (run scripts/setup_tts.py)")
+        staged = self.weight_quant != "off" or self.prompt_cpu
+        load_device = "cpu" if staged else self.device
         with _Quiet(self.args.verbose) as q:
             try:
                 if self.tts is None:
                     cfg = self._TTS_Config({"custom": {
-                        "device": self.device, "is_half": self.half, "version": version,
+                        "device": load_device, "is_half": self.half, "version": version,
                         "t2s_weights_path": str(sp.gpt_path), "vits_weights_path": str(sovits),
                         "bert_base_path": str(pm / "chinese-roberta-wwm-ext-large"),
                         "cnhuhbert_base_path": str(pm / "chinese-hubert-base"),
@@ -1088,21 +1325,117 @@ class VoiceEngine:
                     cfg.configs_path = str(self.args.cache_dir.resolve() / "tts_infer.yaml")
                     self.tts = self._TTS(cfg)
                     self._prompt_template = copy.deepcopy(self.tts.prompt_cache)
+                elif staged:
+                    # Load and compress the new core weights on the CPU, then move only the GPU side to the card.
+                    self.tts.configs.device = "cpu"
+                    self.tts.init_t2s_weights(str(sp.gpt_path))
+                    self.tts.init_vits_weights(str(sovits))
                 else:
                     self.tts.init_t2s_weights(str(sp.gpt_path))
                     self.tts.init_vits_weights(str(sovits))
+                if staged:
+                    self._stage_models_on_gpu(self.tts)
             except Exception:
                 LOG.error("loading %s failed:\n%s", sp.id, q.tail())
                 raise
         self.model_version = str(self.tts.configs.version)
         self.tts.empty_cache = self._empty_cache
         self.tts.audio_postprocess = self._audio_postprocess
+        self._install_sv_embedding_cache(self.tts)
         if "Pro" in version and not getattr(self.tts, "is_v2pro", False):
             raise RuntimeError(f"{sp.sovits_path.name} was loaded as {self.model_version}, expected {version}")
         self.speaker = sp
         self._prompts.clear()
         self._refs.clear()
+        self._sv_embedding_cache.clear()
         LOG.info("loaded speaker %s in %.1f s (%s)", sp.id, time.perf_counter() - t0, self.model_version)
+
+    def _stage_models_on_gpu(self, tts: Any) -> None:
+        """Quantize core weights while they are on the CPU, then move the chosen models to the CUDA device."""
+        import torch
+        from weight_quant import quantize_module_weights
+
+        self.quantized_layers = {"gpt": 0, "sovits": 0}
+        if self.weight_quant != "off":
+            if self.weight_quant_scope in ("all", "gpt"):
+                self.quantized_layers["gpt"] = quantize_module_weights(tts.t2s_model, self.weight_quant)
+            if self.weight_quant_scope in ("all", "sovits"):
+                self.quantized_layers["sovits"] = quantize_module_weights(tts.vits_model, self.weight_quant)
+            gc.collect()
+        tts.configs.device = self.device
+        tts.configs.is_half = False
+        tts.precision = torch.float32
+        tts.t2s_model = tts.t2s_model.to(self.device)
+        tts.vits_model = tts.vits_model.to(self.device)
+        sv = getattr(tts, "sv_model", None)
+        if sv is not None and getattr(sv, "embedding_model", None) is not None:
+            sv.embedding_model = sv.embedding_model.to(self.device)
+        if self.prompt_cpu:
+            # BERT stays where it was loaded (CPU) and TextPreprocessor already points at the CPU. HuBERT is called
+            # directly on a CUDA tensor, so move its input to the CPU and its feature back to the GPU around forward.
+            self._install_hubert_cpu_hook(tts)
+        else:
+            tts.bert_model = tts.bert_model.to(self.device)
+            tts.cnhuhbert_model = tts.cnhuhbert_model.to(self.device)
+            pre = getattr(tts, "text_preprocessor", None)
+            if pre is not None:
+                pre.device = torch.device(self.device)
+        gc.collect()
+        if self.device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    def _install_hubert_cpu_hook(self, tts: Any) -> None:
+        model = getattr(getattr(tts, "cnhuhbert_model", None), "model", None)
+        if model is None or getattr(model, "_openamika_cpu_offload", False):
+            return
+        import torch
+        target = self.device
+
+        def move(value, device):
+            if torch.is_tensor(value):
+                return value.to(device)
+            if isinstance(value, tuple):
+                return tuple(move(v, device) for v in value)
+            if isinstance(value, list):
+                return [move(v, device) for v in value]
+            if isinstance(value, dict):
+                return {k: move(v, device) for k, v in value.items()}
+            return value
+
+        def before(_module, args, kwargs):
+            return move(args, "cpu"), move(kwargs, "cpu")
+
+        def after(_module, _args, _kwargs, output):
+            return move(output, target)
+
+        model.register_forward_pre_hook(before, with_kwargs=True)
+        model.register_forward_hook(after, with_kwargs=True)
+        model._openamika_cpu_offload = True
+
+    def _install_sv_embedding_cache(self, tts: Any) -> None:
+        """Cache compute_embedding3 per reference audio tensor; upstream calls it on every synthesis."""
+        sv = getattr(tts, "sv_model", None)
+        if sv is None or id(sv) == self._sv_cache_installed_id:
+            return
+        original = sv.compute_embedding3
+        cache = self._sv_embedding_cache
+
+        def cached(wav):
+            key = id(wav)
+            hit = cache.get(key)
+            if hit is not None and hit[0] is wav:
+                cache.move_to_end(key)
+                return hit[1]
+            emb = original(wav)
+            # Hold the source tensor as well, so an id cannot be reused for a different reference while cached.
+            cache[key] = (wav, emb)
+            while len(cache) > self.PROMPT_CACHE_SIZE:
+                cache.popitem(last=False)
+            return emb
+
+        sv._openamika_compute_embedding3 = original
+        sv.compute_embedding3 = cached
+        self._sv_cache_installed_id = id(sv)
 
     def _audio_postprocess(self, audio, sr, batch_index_list=None, speed_factor=1.0, split_bucket=True,
                            fragment_interval=0.3, super_sampling=False):
@@ -1193,13 +1526,26 @@ class VoiceEngine:
         c = self.tts.configs
         return int(self.tts.vocoder_configs["sr"]) if getattr(c, "use_vocoder", False) else int(c.sampling_rate)
 
+    def _sdpa_context(self) -> Any:
+        """Force the math SDPA backend on pre-Turing CUDA cards; a no-op elsewhere."""
+        torch = sys.modules.get("torch")
+        if not self.sdpa_math or torch is None:
+            return contextlib.nullcontext()
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            return sdpa_kernel([SDPBackend.MATH])
+        except Exception:  # noqa: BLE001  (older PyTorch)
+            return torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=False)
+
     def _run(self, inputs: dict) -> tuple[int, Any, list[float]]:
         """One upstream TTS.run(): (sample rate, int16 samples, [prompt, text, gpt, sovits] seconds or []).
         The samples are always at output_sr: when upstream finds nothing to speak it yields a second of zeros at
         16 kHz instead, which comes back as no samples at all."""
         import numpy as np
         self._fragments = None
-        with _Quiet(self.args.verbose) as q:
+        torch = sys.modules.get("torch")
+        inference = torch.inference_mode() if torch is not None else contextlib.nullcontext()
+        with _Quiet(self.args.verbose) as q, inference, self._sdpa_context():
             try:
                 # run() yields once; on failure it yields a second of silence first and raises after,
                 # so drain it to surface the exception
@@ -1634,6 +1980,10 @@ class Server:
                 "speed_needs_ffmpeg": e.speed_ffmpeg, "text_split": self.args.text_split,
                 "batch_size": self.args.batch_size, "trim_silence": self.args.trim_silence,
                 "cuda_graph": not getattr(self.args, "no_cuda_graph", False),
+                "weight_quant": e.weight_quant, "weight_quant_scope": e.weight_quant_scope,
+                "quantized_layers": e.quantized_layers if e.weight_quant != "off" else {},
+                "prompt_cpu": e.prompt_cpu,
+                "sdpa": "math" if e.sdpa_math else "default",
                 "threads": getattr(self.args, "threads", None),
                 "ref_max_s": e.ref_max_s,
                 "dropout_guard": self.args.dropout_guard,

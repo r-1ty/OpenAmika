@@ -17,6 +17,12 @@ def test_profiles_cover_legacy_cards_without_rocm():
     assert gpu_profile.PROFILES["stt-cuda126"]["env"]["STT_WEIGHT_QUANT"] == "int8"
     assert gpu_profile.PROFILES["stt-cuda128"]["env"]["STT_WEIGHT_QUANT"] == "off"
     assert gpu_profile.PROFILES["tts-cuda126"]["env"]["TTS_HALF"] == "0"
+    assert gpu_profile.PROFILES["tts-cuda126"]["env"]["TTS_BATCH_SIZE"] == "1"
+    assert gpu_profile.PROFILES["tts-cuda126"]["env"]["TTS_PROMPT_CPU"] == "1"
+    eight = gpu_profile.PROFILES["tts-cuda126-8g"]["env"]
+    assert eight["TTS_HALF"] == "0" and eight["TTS_BATCH_SIZE"] == "4"
+    assert eight["TTS_PROMPT_CPU"] == "0" and eight["TTS_WEIGHT_QUANT"] == "int8"
+    assert eight["TTS_SDPA"] == "auto" and eight["TTS_FULL_STEP_GRAPH"] == "1"
 
 
 def test_apply_profiles_merges_env_and_preserves_other_lines(tmp_path):
@@ -40,6 +46,8 @@ def test_apply_profiles_merges_env_and_preserves_other_lines(tmp_path):
 def test_recommend_by_hardware():
     assert gpu_profile.recommend(7.5, False) == ("stt-cuda128", "tts-cuda128")
     assert gpu_profile.recommend(6.1, False) == ("stt-cuda126", "tts-cuda126")
+    assert gpu_profile.recommend(6.1, False, 8.0) == ("stt-cuda126", "tts-cuda126-8g")
+    assert gpu_profile.recommend(6.1, False, 3.0) == ("stt-cuda126", "tts-cuda126")
     assert gpu_profile.recommend(5.2, False) == ("stt-cpu", "tts-cpu")
     assert gpu_profile.recommend(None, True) == ("stt-vulkan", "tts-cpu")
     assert gpu_profile.recommend(None, False) == ("stt-cpu", "tts-cpu")

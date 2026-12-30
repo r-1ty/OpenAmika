@@ -141,14 +141,35 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--dropout-guard` / `--no-dropout-guard` | on | speak a sentence again when its audio is far too short for its text (see below) |
 | `--dropout-retries` | `2` | at most this many extra takes of such a sentence |
 | `--no-cuda-graph` | off | disable upstream's CUDA-graph acceleration of the GPT stage (also `TTS_CUDA_GRAPH=0`) |
+| `--weight-quant` | `off` | core GPT/SoVITS weight storage `off`, `half` or `int8`, keeping FP32 compute (needs `--no-half`; also `TTS_WEIGHT_QUANT`) |
+| `--weight-quant-scope` | `all` | which core models to compress: `all`, `gpt` or `sovits` (also `TTS_WEIGHT_QUANT_SCOPE`) |
+| `--sdpa` | `auto` | attention backend: `auto` selects `math` on pre-Turing CUDA (Pascal/Volta), where PyTorch's default CUTLASS sm50 fallback is slow, and `default` on Turing+; `math` or `default` force one (also `TTS_SDPA`) |
+| `--full-step-graph` / `--no-full-step-graph` | on | for single-sentence (batch 1) synthesis, capture GPT prediction, sampling, audio embedding and state update in a CUDA graph in addition to upstream's transformer-forward graph; multi-sentence batches use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
+| `--prompt-cpu` / `--no-prompt-cpu` | off | load on CPU and keep BERT/HuBERT on CPU, moving GPT/SoVITS/SV to the GPU: saves about 1.5 GB of VRAM but makes first use of an emotion and Chinese/Japanese target text slower (also `TTS_PROMPT_CPU=1`) |
 | `--threads` | torch default | CPU threads (`torch.set_num_threads`; also `TTS_THREADS`) |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
-
-For deployment, these flags also have environment defaults: `TTS_DEVICE`, `TTS_HALF` (1/0), `TTS_BATCH_SIZE`,
-`TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_THREADS`, `TTS_REF_MAX_S`, `TTS_PORT` and `TTS_HOST`. Command-line
-flags override the environment; the effective tuning values are reported by `/api/health`.
 | `--verbose` | off | show upstream's console output |
 | `--cors` | off | let browser pages on other origins connect (local testing; socket.io-client needs `transports: ["websocket"]`, see below) |
+
+For deployment, these flags also have environment defaults: `TTS_DEVICE`, `TTS_HALF` (1/0), `TTS_BATCH_SIZE`,
+`TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_WEIGHT_QUANT`,
+`TTS_WEIGHT_QUANT_SCOPE`, `TTS_SDPA`, `TTS_FULL_STEP_GRAPH`, `TTS_PROMPT_CPU`, `TTS_THREADS`, `TTS_REF_MAX_S`,
+`TTS_PORT` and `TTS_HOST`. Command-line
+flags override the environment; the effective tuning values are reported by `/api/health`.
+
+`--weight-quant` keeps FP32 compute and compresses the stored core weights (quantized on the CPU before the model
+moves to the GPU); it changes the waveform slightly, so compare output if the voice must stay identical, and leave
+`TTS_WEIGHT_QUANT=off` otherwise. VITS weight normalization is materialized before the weights are copied (its hooks
+otherwise apply the normalised weight only at forward time). `--prompt-cpu` is for cards without room for the prompt
+encoders next to the core models: it makes the first use of an emotion and Chinese/Japanese target text slower, so it
+stays off where VRAM allows. On Pascal the GPT attention was the largest single CUDA cost: PyTorch's default
+memory-efficient SDPA fallback (`fmha_cutlassF_f32_...sm50`) took about 45% of GPU kernel time; `--sdpa math` uses
+cuBLAS GEMMs + softmax instead and gave ~22% lower GPT time on a GTX 1080. `auto` turns this on for pre-Turing cards
+only, since Turing and newer have faster attention kernels. Capturing the rest of the token step
+(`--full-step-graph`) then removes most of the per-token Python launch/synchronization work on single-sentence
+requests, cutting the warmed 3.12 s neutral clip on a GTX 1080 from 0.68 s to 0.53 s (GPT 0.39 s + SoVITS 0.04 s;
+RTF 0.17). The captured sampler fills its uniform noise outside the graph and uses a GPU-only fused top-k/top-p pass
+equivalent to upstream's sampler; if capture fails the server logs it and stays on upstream's token loop.
 
 Start-up loads the models and runs four short warm-up lines (English, Chinese, Japanese, and English with a kana
 word, which loads the language splitter); `/ping` answers `503 loading` until then and `ok` afterwards, which is

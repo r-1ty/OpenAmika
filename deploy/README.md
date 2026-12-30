@@ -140,7 +140,8 @@ Polaris, or `stt-cuda126` + `tts-cuda126` on a GTX 10).
 | Profile | Hardware | STT | TTS | Service extra |
 | --- | --- | --- | --- | --- |
 | `stt-cuda128` / `tts-cuda128` | NVIDIA Turing / RTX 20xx+ (sm_75+) | PyTorch SenseVoice CUDA 12.8 | GPT-SoVITS CUDA 12.8, fp16, batch 4, CUDA graphs | `cu128` (default) |
-| `stt-cuda126` / `tts-cuda126` | NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx; driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 compute, int8 weight storage | GPT-SoVITS CUDA 12.6, fp32, batch 2 | `cu126` |
+| `stt-cuda126` / `tts-cuda126-8g` | NVIDIA Maxwell/Pascal/Volta with 8 GB+ (GTX 1070/1080, P100; driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 compute, int8 weight storage | GPT-SoVITS CUDA 12.6, fp32 compute, int8 core weights, batch 4 | `cu126` |
+| `stt-cuda126` / `tts-cuda126` | NVIDIA Maxwell/Pascal/Volta with under 8 GB (driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 compute, int8 weight storage | GPT-SoVITS CUDA 12.6, fp32, batch 1, BERT/HuBERT prompt encoders on CPU | `cu126` |
 | `stt-vulkan` | Any Vulkan GPU (Polaris gfx803, older AMD/Intel, GTX 10 alternative) | SenseVoice.cpp ggml Vulkan, q8_0 GGUF | — | `ggml` |
 | `stt-cpu` | No usable GPU | SenseVoice.cpp ggml CPU (or `--backend torch --device cpu`) | — | `ggml` / `cpu` |
 | `tts-cpu` | No supported GPU (Polaris gfx803, CPU-only host) | — | GPT-SoVITS CPU fp32, batch 1, tuned threads | `cpu` |
@@ -151,9 +152,11 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
 - **GTX 10 (Pascal)**: PyTorch cu126 wheels still include sm_60/61 kernels, so both services stay on the same
   GPT-SoVITS/SenseVoice code and Amika's fine-tuned voice, with GPU acceleration. CUDA 12.6 is the last CUDA line with
   Pascal kernels, so these pins are terminal; stay on the R580 driver branch (R560 already works with cu126). Use
-  `TTS_HALF=0` (Pascal fp16 is slow) and `TTS_BATCH_SIZE=1`–`2` for small VRAM: fp32 batch 2 on a GTX 1080 used
-  ~3.3 GB VRAM (RTF ~0.47); a 3 GB card will not fit that, so lower the batch size or use `tts-cpu`. Do not use cu128
-  on Pascal: those wheels start at sm_70.
+  `TTS_HALF=0` (Pascal fp16 is slow). On 8 GB cards the `tts-cuda126-8g` profile keeps the prompt encoders on the GPU,
+  stores the GPT/SoVITS core weights as int8 while computing in fp32, and uses batch 4 (about 1.1 GB core VRAM at
+  batch 2 in the lab; the unquantized core needed 1.7 GB). `tts-cuda126` (under 8 GB) puts BERT/HuBERT on the CPU
+  and uses batch 1 so the service fits a 3 GB card; first use of a new emotion and Chinese/Japanese target text are
+  slower there (see the measured notes below). Do not use cu128 on Pascal: those wheels start at sm_70.
 - **Polaris gfx803** (and other Vulkan-only cards): use `stt-vulkan` with the torch-free `ggml` STT extra
   (`scripts/setup_stt_ggml.py`). TTS has no usable Vulkan GPT-SoVITS runtime for the current v2ProPlus voice, so
   `tts-cpu` runs the existing engine with the exact voice on CPU: `TTS_HALF=0`, `TTS_BATCH_SIZE=1`, and
@@ -169,7 +172,11 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
     on a multi-GPU host force the ggml Vulkan card with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`
     (or `VK_DRIVER_FILES=...`; use `nvidia_icd.json` for the NVIDIA card), since ggml picks the first Vulkan device.
   - TTS: `TTS_DEVICE=auto|cuda:0|cpu`, `TTS_HALF=1|0`, `TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH=1|0`,
-    `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health` reports the effective values.
+    `TTS_WEIGHT_QUANT=off|half|int8` (core GPT/SoVITS Linear/Conv weights stored compressed, FP32 compute;
+    requires `TTS_HALF=0`), `TTS_WEIGHT_QUANT_SCOPE=all|gpt|sovits`, `TTS_SDPA=auto|math|default` (auto picks
+    math attention on pre-Turing CUDA), `TTS_FULL_STEP_GRAPH=1|0` (single-sentence token-step CUDA graph),
+    `TTS_PROMPT_CPU=1|0` (keep BERT/HuBERT on CPU), `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health` reports the
+    effective values, quantized layer counts, `prompt_cpu`, `sdpa` and `full_step_graph`.
 - **Measured STT notes** (GTX 1080 + RX 570, same 5.55 s sample, warmed median of 3): PyTorch cu126 fp32 on the
   GTX 1080 took 0.081 s (RTF 0.015; peak reserved 1224 MiB) without `inference_mode`; with `inference_mode` it is
   0.062 s (RTF 0.011; 1008 MiB). With `STT_WEIGHT_QUANT=int8` (FP32 compute, int8-stored Linear weights, quantized
@@ -179,6 +186,37 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
   0.18 s on both Vulkan GPUs, so short ggml timings are dominated by fixed dispatch/graph overhead. On GTX 10,
   PyTorch cu126 with `STT_WEIGHT_QUANT=int8` is the fastest low-VRAM STT path; use ggml Vulkan where PyTorch has no
   usable GPU (Polaris or other Vulkan-only cards). The cold first PyTorch call adds ~0.6 s once.
+- **Measured TTS notes** (GTX 1080, cu126, fp16 off, fixed seed 1234, warmed English line "Good morning, I slept so
+  well last night."): an unquantized test instance took 0.95 s synth (GPT 0.81 s, SoVITS 0.04 s, rest text/overhead;
+  1.7 GB allocated), while the live pre-change service took 0.99 s (GPT 0.83–0.86 s). `TTS_WEIGHT_QUANT=int8` on the
+  GPT and SoVITS core took 0.85–0.87 s synth (GPT 0.71–0.72 s, SoVITS 0.04–0.05 s) with 1.08 GB allocated; `half`
+  storage took 0.96 s (no speed gain). The test instance had `TTS_PROMPT_CPU=1` because the desk deployment was
+  using the card; that mode does not change the warmed GPT/SoVITS stages but makes new-emotion prompt encoding about
+  5 s and Chinese target text about 0.6 s slower, so the 8 GB profile leaves it off and only the under-8 GB profile
+  uses it. The largest remaining GPU hotspot was GPT attention: profiling 77 tokens (3.12 s audio) showed PyTorch's
+  default memory-efficient SDPA fallback (`fmha_cutlassF_f32_aligned_64x64_rf_sm50`) took 322 ms of 682 ms CUDA
+  kernel time (47%), 24 calls per token. `TTS_SDPA=math` (automatic on pre-Turing cards) replaces it with cuBLAS GEMMs
+  and softmax and cuts the warmed neutral request to 0.68 s synth (GPT 0.54 s, SoVITS 0.04 s; RTF 0.21), from 0.85 s
+  (GPT 0.72 s) with int8 and default SDPA. Unquantized with math was 0.76 s (GPT 0.62 s), so int8 still saves ~0.08 s
+  after the attention fix. With math SDPA, the remaining GPT time was per-token linear GEMVs (~116 ms for 7,297
+  calls), softmax/attention elementwise kernels (~100 ms) and host-side kernel launches/synchronization (about
+  140 ms of CPU work inside the token loop, because upstream's CUDA graph captures only the transformer forward).
+  `TTS_FULL_STEP_GRAPH=1` captures GPT prediction, sampling, audio embedding and the state update for the common
+  single-sentence batch in one cached CUDA graph (the sampler's uniform noise is filled outside the graph; the graph
+  is captured once at startup and replayed for steady-state tokens, while the first bound token and multi-sentence
+  batches keep upstream's loop). That cuts the warmed neutral request to 0.53 s synth (GPT 0.39 s, SoVITS
+  0.04 s; RTF 0.17) - down from 0.99 s on the pre-change live service. Other warmed clips (before live service ->
+  final): happy 0.60 -> 0.37 s, Japanese 0.91 -> 0.54 s, sad 0.65 -> 0.37 s, whisper 0.81 -> 0.47 s, caring
+  0.69 -> 0.43 s, two-sentence turn 0.92 -> 0.55 s. Runtime shims also run synthesis under `torch.inference_mode()`
+  and cache the v2ProPlus speaker embedding per reference. A GPU-only fused sampler without a full-step graph
+  (verified to pick identical tokens for the same RNG), disabling upstream's FlashAttention path, and quantizing
+  only GPT weights gave no measurable gain on the GTX 1080 and are not included. Weight-only int8 changes the
+  waveform slightly (the neutral clip went from 3.52 to 3.12 s at the same seed); all 16 fixed-seed before/after
+  clips were transcribed identically by the live SenseVoice STT service, and both sets are in
+  `tts-samples-gtx1080/` for listening. Set `TTS_WEIGHT_QUANT=off` to keep the original FP32 weights at the cost of
+  the speed and VRAM gain. Weight normalization in the VITS layers is materialized before copying weights; copying
+  the stale `.weight` before hooks run collapses output to near silence, so `weight_quant.py` handles that and has a
+  regression test.
 - `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env and sync command;
   `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching paths/token;
   `detect` inspects `nvidia-smi`/`vulkaninfo` and recommends profiles (override with `--compute-cap 6.1`).
