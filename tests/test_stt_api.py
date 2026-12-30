@@ -50,6 +50,24 @@ def test_health_answers_without_a_token_and_reports_the_engine():
         body = client.get("/health").json()
     assert body["status"] == "ok" and body["component"] == "stt"
     assert body["model"] == "sense" and body["device"] == "cpu" and body["model_loaded"] is True
+    assert body["backend"] == "torch"
+
+
+def test_health_reports_backend_and_tuning():
+    app = stt_api.create_app(engine=FakeEngine(), token=TOKEN, model="q8.gguf", device="vulkan", backend="ggml",
+                             tuning={"threads": 4, "flash_attn": True, "gpu": True, "precision": None})
+    with TestClient(app) as client:
+        body = client.get("/health").json()
+    assert body["backend"] == "ggml" and body["device"] == "vulkan"
+    assert body["threads"] == 4 and body["flash_attn"] is True and body["gpu"] is True
+    assert "precision" not in body
+
+
+def test_resolve_torch_device_auto():
+    assert asr_engine.resolve_torch_device("auto", True) == "cuda:0"
+    assert asr_engine.resolve_torch_device("auto", False) == "cpu"
+    assert asr_engine.resolve_torch_device("cuda:1", False) == "cuda:1"
+    assert asr_engine.resolve_torch_device("", True) == "cuda:0"
 
 
 def test_asr_requires_the_service_token_when_configured():

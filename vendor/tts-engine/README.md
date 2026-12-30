@@ -140,8 +140,13 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--trim-silence` / `--no-trim-silence` | on | cut the silence before and after the speech to 0.12 s (see below) |
 | `--dropout-guard` / `--no-dropout-guard` | on | speak a sentence again when its audio is far too short for its text (see below) |
 | `--dropout-retries` | `2` | at most this many extra takes of such a sentence |
-| `--no-cuda-graph` | off | disable upstream's CUDA-graph acceleration of the GPT stage |
+| `--no-cuda-graph` | off | disable upstream's CUDA-graph acceleration of the GPT stage (also `TTS_CUDA_GRAPH=0`) |
+| `--threads` | torch default | CPU threads (`torch.set_num_threads`; also `TTS_THREADS`) |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
+
+For deployment, these flags also have environment defaults: `TTS_DEVICE`, `TTS_HALF` (1/0), `TTS_BATCH_SIZE`,
+`TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_THREADS`, `TTS_REF_MAX_S`, `TTS_PORT` and `TTS_HOST`. Command-line
+flags override the environment; the effective tuning values are reported by `/api/health`.
 | `--verbose` | off | show upstream's console output |
 | `--cors` | off | let browser pages on other origins connect (local testing; socket.io-client needs `transports: ["websocket"]`, see below) |
 

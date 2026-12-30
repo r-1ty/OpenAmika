@@ -183,13 +183,38 @@ SEED_SPAN = 2 ** 32                  # upstream also seeds numpy, which takes 0 
 
 
 # ----------------------------------------------------------------------------- CLI
+def env_bool(name: str) -> Optional[bool]:
+    """Parse a boolean tuning env var (1/true/yes/on, 0/false/no/off); None when unset/blank/unknown."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def env_number(name: str, cast: Callable[[str], Any], default: Any = None) -> Any:
+    """Numeric tuning env var; default when unset or blank. Raises ValueError naming the env var when invalid."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return cast(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be a number (got {raw!r})") from None
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=SERVER_NAME)
-    ap.add_argument("--port", type=int, default=8031)
-    ap.add_argument("--host", default="127.0.0.1",
+    ap.add_argument("--port", type=int, default=int(os.getenv("TTS_PORT") or 8031))
+    ap.add_argument("--host", default=os.getenv("TTS_HOST") or "127.0.0.1",
                     help="bind address or comma-separated list; :: is a dual-stack wildcard")
-    ap.add_argument("--device", default="auto", help="auto (cuda > mps > cpu), cuda, cuda:N, cpu or mps")
-    ap.add_argument("--half", action=argparse.BooleanOptionalAction, default=None,
+    ap.add_argument("--device", default=os.getenv("TTS_DEVICE") or "auto",
+                    help="auto (cuda > mps > cpu), cuda, cuda:N, cpu or mps")
+    ap.add_argument("--half", action=argparse.BooleanOptionalAction, default=env_bool("TTS_HALF"),
                     help="fp16 inference (default: on for CUDA, off elsewhere)")
     ap.add_argument("--character", default=None, help="speaker to load at start (default: first in Speakers/)")
     ap.add_argument("--gpt-sovits-dir", type=Path, default=ENGINE_DIR / "GPT-SoVITS")
@@ -210,11 +235,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     help=f"speaking rate, {SPEED_RANGE[0]}-{SPEED_RANGE[1]} (applied inside the SoVITS decoder)")
     ap.add_argument("--fragment-interval", type=float, default=0.25,
                     help="pause between sentences (fragments), seconds")
-    ap.add_argument("--batch-size", type=int, default=4,
+    ap.add_argument("--batch-size", type=int, default=env_number("TTS_BATCH_SIZE", int, 4),
                     help="fragments (sentences) the GPT stage decodes at once (default: 4; each slot holds ~50 MB of "
                          "VRAM)")
     ap.add_argument("--seed", type=int, default=-1)
-    ap.add_argument("--ref-max-s", type=float, default=DEFAULT_REF_MAX_S,
+    ap.add_argument("--ref-max-s", type=float, default=env_number("TTS_REF_MAX_S", float, DEFAULT_REF_MAX_S),
                     help=f"longest reference clip used whole, with its transcript (default: {DEFAULT_REF_MAX_S:g} s; "
                          f"upstream's own limit is {UPSTREAM_REF_MAX_S:g} s); longer clips are trimmed and spoken "
                          "without their transcript")
@@ -226,7 +251,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                          "sentence (default: on)")
     ap.add_argument("--dropout-retries", type=int, default=2,
                     help="at most this many extra takes of a run that came out too short (default: 2)")
-    ap.add_argument("--no-cuda-graph", action="store_true", help="disable upstream's CUDA-graph AR acceleration")
+    ap.add_argument("--no-cuda-graph", action="store_true", default=env_bool("TTS_CUDA_GRAPH") is False,
+                    help="disable upstream's CUDA-graph AR acceleration (also TTS_CUDA_GRAPH=0)")
+    ap.add_argument("--threads", type=int, default=env_number("TTS_THREADS", int),
+                    help="CPU threads for torch (torch.set_num_threads); default torch's own choice")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--cors", action="store_true", help="allow browser pages from any origin (local testing)")
     ap.add_argument("--verbose", action="store_true", help="show upstream GPT-SoVITS console output")
@@ -240,6 +268,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ap.error("--dropout-retries must be 0 or more")
     if args.batch_size < 1:
         ap.error("--batch-size must be 1 or more")
+    if args.threads is not None and args.threads < 1:
+        ap.error("--threads must be 1 or more")
     if not (REF_MIN_S + 0.5 <= args.ref_max_s <= 30.0):
         ap.error(f"--ref-max-s must be between {REF_MIN_S + 0.5:g} and 30 seconds")
     return args
@@ -996,6 +1026,8 @@ class VoiceEngine:
         self.state = "loading"
         self.notes = prepare_upstream(self.args.gpt_sovits_dir.resolve())
         import torch
+        if getattr(self.args, "threads", None):
+            torch.set_num_threads(int(self.args.threads))
         self.device, self.half = self._pick_device()
         if self.device.startswith("cuda"):
             idx = torch.device(self.device).index or 0
@@ -1601,6 +1633,8 @@ class Server:
                 "requests": e.requests, "pending": self.pending, "ffmpeg": self.ffmpeg, "opus": self.opus_ok,
                 "speed_needs_ffmpeg": e.speed_ffmpeg, "text_split": self.args.text_split,
                 "batch_size": self.args.batch_size, "trim_silence": self.args.trim_silence,
+                "cuda_graph": not getattr(self.args, "no_cuda_graph", False),
+                "threads": getattr(self.args, "threads", None),
                 "ref_max_s": e.ref_max_s,
                 "dropout_guard": self.args.dropout_guard,
                 "dropout_retries": self.args.dropout_retries, "retries": e.retries, **e.notes, **e.vram()}

@@ -33,16 +33,23 @@ uv sync --project deploy/services/gateway --frozen
 uv sync --project deploy/services/brain --frozen
 uv sync --project deploy/services/brain --frozen --extra messengers   # only if the bots are used
 
-# GPU host: only the enabled services
-uv sync --project deploy/services/stt --frozen
+# GPU host: only the enabled services, each with ONE accelerator extra (see "GPU compatibility and profiles")
+uv sync --project deploy/services/stt --frozen --extra cu128    # default: NVIDIA Turing/RTX 20xx+
+# uv sync --project deploy/services/stt --frozen --extra cu126  # GTX 9xx/10xx (legacy CUDA 12.6)
+# uv sync --project deploy/services/stt --frozen --extra cpu    # PyTorch CPU
+# uv sync --project deploy/services/stt --frozen --extra ggml   # torch-free SenseVoice.cpp Vulkan/CPU
 uv sync --project deploy/services/embedder --frozen
-uv sync --project deploy/services/tts --frozen
+uv sync --project deploy/services/tts --frozen --extra cu128    # default: NVIDIA Turing/RTX 20xx+
+# uv sync --project deploy/services/tts --frozen --extra cu126  # GTX 9xx/10xx (legacy CUDA 12.6)
+# uv sync --project deploy/services/tts --frozen --extra cpu    # CPU (Polaris / CPU-only host)
 ```
 
-The projects are independent on purpose: the gateway uses CPU PyTorch, STT/embedder use CUDA PyTorch, and TTS pins
+The projects are independent on purpose: the gateway uses CPU PyTorch, the embedder uses CUDA PyTorch, and TTS pins
 Python 3.11, numpy 1.26 and PyTorch 2.9. TTS therefore has its own lock rather than a conflicting shared workspace.
-uv's cache shares identical package files between environments, and a host never receives environments or models for
-services it does not run.
+STT and TTS select their PyTorch build through conflicting uv extras (`cu128` default, `cu126` legacy CUDA, `cpu`);
+STT also has a torch-free `ggml` extra for the SenseVoice.cpp Vulkan/CPU backend. There is no ROCm profile. uv's
+cache shares identical package files between environments, and a host never receives environments or models for
+services it does not run. Each project has one `uv.lock` covering every extra; sync with `--frozen`.
 
 ## Always-on host
 
@@ -83,7 +90,10 @@ services it does not run.
 
 1. Check out this repository, install uv, and sync only the service projects this host runs (see above). Then fetch
    weights only for those services:
-   - STT: `python scripts/download_sensevoice.py` (standard library; downloads `speech/models/`).
+   - STT (torch backend): `python scripts/download_sensevoice.py` (standard library; downloads `speech/models/`).
+   - STT (ggml/Vulkan or ggml/CPU backend): `python scripts/setup_stt_ggml.py` (builds the pinned SenseVoice.cpp
+     worker under `vendor/stt-ggml/` and downloads a pinned GGUF to `speech/models/ggml/`; needs git, cmake, a C++17
+     compiler and for Vulkan `glslc` + Vulkan headers/loader; `--model q8_0|fp16|q5_k`, `--cpu-only`, `--skip-*`).
    - Embedder: `uv run --project deploy/services/embedder --frozen python brain/embed_server.py --download`.
    - TTS: let uv own the packages, while the existing setup script fetches the pinned GPT-SoVITS checkout, pretrained
      models and voice into `vendor/tts-engine/`:
@@ -99,11 +109,12 @@ services it does not run.
 2. `cp deploy/gpu/.env.example deploy/gpu/.env` and fill it in: only the Python paths for services this host runs,
    `GPU_BIND_ADDR` (the LAN address or comma-separated list of addresses of this host; `::` alone is a dual-stack
    wildcard for IPv4+IPv6), `GPU_HEALTH_HOST` (a loopback/address the healthchecks can reach; `localhost` works with
-   `::`), `AMIKA_SERVICE_TOKEN` (same as always-on) and devices.
+   `::`), `AMIKA_SERVICE_TOKEN` (same as always-on), devices, and the STT/TTS backend + tuning values for this card
+   (start from a profile with `python scripts/gpu_profile.py apply <stt-profile> <tts-profile>`).
 3. Edit `deploy/gpu/systemd-compose.yaml` (copy from `.example`) and keep only the services this host runs — one host
    can run any subset of STT, TTS and embedder, and each can live on a different GPU machine. Different cards/models
-   are fine; pick devices per service. Every service accepts a comma-separated `--host` list; `::` alone accepts IPv4
-   and IPv6 on the same port, while `0.0.0.0,::` binds separate per-family listeners. Healthchecks use
+   are fine; pick devices/backends per service. Every service accepts a comma-separated `--host` list; `::` alone
+   accepts IPv4 and IPv6 on the same port, while `0.0.0.0,::` binds separate per-family listeners. Healthchecks use
    `${GPU_HEALTH_HOST}` so they keep working with IPv6 literals and wildcard binds. There is no vision unit: put
    your VLM server under your own process manager.
 4. `sc up` in `deploy/gpu`.
@@ -114,6 +125,49 @@ services it does not run.
      network rules; do not expose it publicly.
 6. A custom wake word ("hey amika") is a browser asset, not a GPU service: train an openWakeWord classifier and put
    it in `ui/vendor/wake/models/hey_amika.onnx` on the always-on host (see below).
+
+## GPU compatibility and profiles
+
+The existing CUDA 12.8 pins stay the default for NVIDIA Turing/RTX 20xx and newer. Per-service profiles add options
+for older cards and tune the runtimes; profiles can be mixed on one host (for example `stt-vulkan` + `tts-cpu` on
+Polaris, or `stt-cuda126` + `tts-cuda126` on a GTX 10).
+
+| Profile | Hardware | STT | TTS | Service extra |
+| --- | --- | --- | --- | --- |
+| `stt-cuda128` / `tts-cuda128` | NVIDIA Turing / RTX 20xx+ (sm_75+) | PyTorch SenseVoice CUDA 12.8 | GPT-SoVITS CUDA 12.8, fp16, batch 4, CUDA graphs | `cu128` (default) |
+| `stt-cuda126` / `tts-cuda126` | NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx; driver R560–R580) | PyTorch SenseVoice CUDA 12.6, fp32 | GPT-SoVITS CUDA 12.6, fp32, batch 2 | `cu126` |
+| `stt-vulkan` | Any Vulkan GPU (Polaris gfx803, older AMD/Intel, GTX 10 alternative) | SenseVoice.cpp ggml Vulkan, q8_0 GGUF | — | `ggml` |
+| `stt-cpu` | No usable GPU | SenseVoice.cpp ggml CPU (or `--backend torch --device cpu`) | — | `ggml` / `cpu` |
+| `tts-cpu` | No supported GPU (Polaris gfx803, CPU-only host) | — | GPT-SoVITS CPU fp32, batch 1, tuned threads | `cpu` |
+
+There is no ROCm profile (not tested). Notes:
+
+- **GTX 10 (Pascal)**: PyTorch cu126 wheels still include sm_60/61 kernels, so both services stay on the same
+  GPT-SoVITS/SenseVoice code and Amika's fine-tuned voice, with GPU acceleration. CUDA 12.6 is the last CUDA line with
+  Pascal kernels, so these pins are terminal; stay on the R580 driver branch (R560 already works with cu126). Use
+  `TTS_HALF=0` (Pascal fp16 is slow) and `TTS_BATCH_SIZE=1`–`2` for small VRAM: fp32 batch 2 on a GTX 1080 used
+  ~3.3 GB VRAM (RTF ~0.47); a 3 GB card will not fit that, so lower the batch size or use `tts-cpu`. Do not use cu128
+  on Pascal: those wheels start at sm_70.
+- **Polaris gfx803** (and other Vulkan-only cards): use `stt-vulkan` with the torch-free `ggml` STT extra
+  (`scripts/setup_stt_ggml.py`). TTS has no usable Vulkan GPT-SoVITS runtime for the current v2ProPlus voice, so
+  `tts-cpu` runs the existing engine with the exact voice on CPU: `TTS_HALF=0`, `TTS_BATCH_SIZE=1`, and
+  `TTS_THREADS` set to physical cores (e.g. 4 on a 4-core/8-thread CPU). Expect slower-than-real-time output on weak
+  CPUs.
+- **Tuning env vars** (read by the services; CLI flags still override):
+  - STT: `STT_BACKEND=torch|ggml`, `STT_DEVICE=auto|cuda:0|cpu` (auto picks CUDA else CPU), `STT_PRECISION=fp32|fp16`
+    (torch CUDA only), `STT_THREADS`, `STT_GGML_BIN`, `STT_GGML_MODEL`, `STT_GGML_GPU=1|0`,
+    `STT_GGML_FLASH_ATTN=1|0`. `/health` reports backend, device, precision/threads and ggml flags.
+    `STT_GGML_FLASH_ATTN` is off by default (on a Polaris RX 570 it gave a small accuracy regression in testing);
+    on a multi-GPU host force the ggml Vulkan card with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`
+    (or `VK_DRIVER_FILES=...`; use `nvidia_icd.json` for the NVIDIA card), since ggml picks the first Vulkan device.
+  - TTS: `TTS_DEVICE=auto|cuda:0|cpu`, `TTS_HALF=1|0`, `TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH=1|0`,
+    `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health` reports the effective values.
+- `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env and sync command;
+  `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching paths/token;
+  `detect` inspects `nvidia-smi`/`vulkaninfo` and recommends profiles (override with `--compute-cap 6.1`).
+- When switching extras in an existing `.venv`, stop the service first: `uv sync` replaces the installed torch build
+  in place. STT/TTS can also live on separate GPU hosts (different extras per host).
+- The single-host `scripts/setup_tts.py` keeps its existing CUDA/CPU/MPS behaviour (no cu126 option there).
 
 ## Bring-your-own VLM contract
 

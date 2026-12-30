@@ -6,9 +6,13 @@ name: amika-gpu
 
 services:
   # SenseVoice STT API (POST /asr, GET /health) — always-on gateway sends utterance-level PCM here.
+  # STT_BACKEND=torch uses the PyTorch SenseVoice stack (CUDA/CPU); STT_BACKEND=ggml uses the SenseVoice.cpp
+  # worker (Vulkan/CPU). See deploy/README.md "GPU compatibility and profiles".
   stt:
     command: ["${STT_PYTHON:?set STT_PYTHON in .env}", "-u", "speech/stt_api.py",
-              "--host", "${GPU_BIND_ADDR}", "--port", "8034", "--device", "${STT_DEVICE:-cuda:0}"]
+              "--host", "${GPU_BIND_ADDR}", "--port", "8034",
+              "--backend", "${STT_BACKEND:-torch}",
+              "--device", "${STT_DEVICE:-auto}"]
     working_dir: ../..
     env_file: .env
     restart: always

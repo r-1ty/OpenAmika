@@ -75,6 +75,8 @@ vendor/tts-engine/*
 !vendor/tts-engine/README.md
 !vendor/tts-engine/LICENSE
 !vendor/tts-engine/THIRD_PARTY_NOTICES.md
+# ggml/Vulkan STT worker: source checkout, build and GGUF models are created by scripts/setup_stt_ggml.py
+vendor/stt-ggml/
 
 # ── Personal disaggregated deployment (this fork) ────────────────────
 deploy/*/.env

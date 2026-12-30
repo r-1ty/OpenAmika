@@ -593,7 +593,9 @@ def ensure_venv(engine: Path, explicit_python: Optional[str]) -> Path:
 
 def ensure_managed_python(explicit_python: str) -> Path:
     """Validate a uv/project-managed interpreter for --managed-python without creating or installing anything."""
-    vpy = Path(explicit_python).expanduser().resolve()
+    # Do not resolve the final symlink: on Linux a uv venv's bin/python links to the base interpreter and resolving it
+    # drops the venv's site-packages (torch, socketio, ... would then look missing to the import check and self-test).
+    vpy = Path(os.path.abspath(os.path.expanduser(explicit_python)))
     v = py_version([str(vpy)])
     if not vpy.is_file() or v is None:
         raise SetupError(f"--managed-python {vpy} is not a Python interpreter")

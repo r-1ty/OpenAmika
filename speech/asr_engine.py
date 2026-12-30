@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import threading
+from typing import Optional
 
 import numpy as np
 
@@ -37,19 +38,33 @@ def language_tag(raw: str) -> str | None:
     return None
 
 
+def resolve_torch_device(device: str, cuda_available: bool) -> str:
+    """Resolve ``auto`` to cuda:0 when torch sees a CUDA device, else cpu."""
+    want = (device or "auto").strip().lower()
+    if want == "auto":
+        return "cuda:0" if cuda_available else "cpu"
+    return want
+
+
 class SenseVoiceEngine:
     """One loaded SenseVoiceSmall model; inference calls are serialized with a lock."""
 
-    def __init__(self, model_dir: str, device: str = "cuda:0"):
+    def __init__(self, model_dir: str, device: str = "auto", precision: str = "fp32",
+                 threads: Optional[int] = None):
         import torch
         from model import SenseVoiceSmall
 
-        self.device = device
-        self.model_dir = model_dir
         self._torch = torch
+        if threads:
+            torch.set_num_threads(int(threads))
+        self.device = resolve_torch_device(device, torch.cuda.is_available())
+        self.precision = (precision or "fp32").strip().lower()
+        self.model_dir = model_dir
         self._lock = threading.Lock()
-        model, kwargs = SenseVoiceSmall.from_pretrained(model=model_dir, device=device)
+        model, kwargs = SenseVoiceSmall.from_pretrained(model=model_dir, device=self.device)
         model.eval()
+        if self.precision == "fp16" and self.device.startswith("cuda"):
+            model = model.half()
         self.model = model
         self.kwargs = kwargs or {}
 
@@ -59,6 +74,8 @@ class SenseVoiceEngine:
             return "", ""
         with self._lock:
             tensor = self._torch.from_numpy(np.asarray(audio_np, dtype=np.float32))
+            if self.precision == "fp16" and self.device.startswith("cuda"):
+                tensor = tensor.half()
             res = self.model.inference(
                 data_in=[tensor],
                 language=language,
@@ -78,7 +95,12 @@ class SenseVoiceEngine:
         if not audios:
             return []
         with self._lock:
-            tensors = [self._torch.from_numpy(np.asarray(a, dtype=np.float32)) for a in audios]
+            tensors = []
+            for a in audios:
+                tensor = self._torch.from_numpy(np.asarray(a, dtype=np.float32))
+                if self.precision == "fp16" and self.device.startswith("cuda"):
+                    tensor = tensor.half()
+                tensors.append(tensor)
             res = self.model.inference(
                 data_in=tensors,
                 language=language,

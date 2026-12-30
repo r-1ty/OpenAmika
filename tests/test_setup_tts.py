@@ -13,6 +13,7 @@ import http.server
 import importlib.util
 import io
 import json
+import os
 import sys
 import threading
 import urllib.parse
@@ -345,6 +346,16 @@ def test_linux_on_arm_takes_the_torch_pair_that_exists_for_it():
     assert st.torch_build(True, "aarch64") == ("2.10.0", "cu130")
     assert st.TORCH_INDEX["cuda"].endswith("/" + st.TORCH_CUDA) and st.TORCH_LOCAL["cuda"] == "+" + st.TORCH_CUDA
     assert st.TORCH_CUDA_NAME in ("CUDA 12.8", "CUDA 13.0")
+
+
+def test_managed_python_keeps_a_venv_symlink_path(tmp_path):
+    """On Linux a uv venv's bin/python is a symlink to the base interpreter; resolving it loses site-packages."""
+    if os.name == "nt":
+        pytest.skip("POSIX symlink case")
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(sys.executable)
+    assert st.ensure_managed_python(str(link)) == Path(os.path.abspath(link))
 
 
 def test_a_damaged_torch_is_installed_again_but_a_fresh_one_once(monkeypatch, tmp_path):

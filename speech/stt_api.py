@@ -36,31 +36,56 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import service_token  # noqa: E402
 from asr_engine import SenseVoiceEngine, language_tag, pcm16_to_float32  # noqa: E402
+from ggml_engine import GgmlSenseVoiceEngine, default_model_path, default_worker_path  # noqa: E402
 from net_bind import bind_tcp_sockets, parse_bind_hosts  # noqa: E402
 
 APP_NAME = "OpenAmika"
+ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = 8034
-DEFAULT_DEVICE = "cuda:0"
+DEFAULT_DEVICE = "auto"
+BACKENDS = ("torch", "ggml")
 # 60 s of 16 kHz s16le mono: an utterance is capped at 30 s by the gateway, with room for future callers.
 MAX_PCM_BYTES = 60 * 16000 * 2
 logger = logging.getLogger("openamika.stt")
 
 
-def create_app(engine=None, token: Optional[str] = None, model: str = "", device: str = "") -> FastAPI:
-    """App factory; tests pass a fake engine. engine None loads SenseVoice at startup."""
+def create_app(engine=None, token: Optional[str] = None, model: str = "", device: str = "",
+               backend: str = "torch", tuning: Optional[dict] = None, ggml_command: Optional[list] = None,
+               ggml_device: str = "vulkan") -> FastAPI:
+    """App factory; tests pass a fake engine. engine None loads the selected backend at startup."""
     state = {
         "engine": engine,
         "model": model or os.getenv("AMIKA_STT_MODEL", ""),
         "device": device or os.getenv("AMIKA_STT_DEVICE", DEFAULT_DEVICE),
+        "backend": backend,
+        "tuning": dict(tuning or {}),
+        "ggml_command": list(ggml_command or []),
+        "ggml_device": ggml_device,
     }
 
     @asynccontextmanager
     async def lifespan(_app):
         if state["engine"] is None:
             started = time.time()
-            state["engine"] = await run_in_threadpool(SenseVoiceEngine, state["model"], state["device"])
-            logger.info("SenseVoice loaded in %.2fs on %s", time.time() - started, state["device"])
-        yield
+            if state["backend"] == "ggml":
+                if not state["ggml_command"]:
+                    raise RuntimeError("ggml backend needs a worker command (set STT_GGML_BIN or run "
+                                       "scripts/setup_stt_ggml.py)")
+                state["engine"] = await run_in_threadpool(
+                    GgmlSenseVoiceEngine, state["ggml_command"], state["ggml_device"])
+            else:
+                state["engine"] = await run_in_threadpool(
+                    SenseVoiceEngine, state["model"], state["device"],
+                    state["tuning"].get("precision", "fp32"), state["tuning"].get("threads"))
+            state["device"] = getattr(state["engine"], "device", state["device"])
+            logger.info("SenseVoice loaded in %.2fs on %s (backend=%s)", time.time() - started,
+                        state["device"], state["backend"])
+        try:
+            yield
+        finally:
+            close = getattr(state["engine"], "close", None)
+            if close is not None:
+                await run_in_threadpool(close)
 
     app = FastAPI(title="OpenAmika STT", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -71,14 +96,17 @@ def create_app(engine=None, token: Optional[str] = None, model: str = "", device
 
     @app.get("/health")
     async def health():
-        return {
+        body = {
             "status": "ok",
             "app": APP_NAME,
             "component": "stt",
             "model": state["model"],
-            "device": state["device"],
+            "device": getattr(state["engine"], "device", state["device"]),
             "model_loaded": state["engine"] is not None,
+            "backend": state["backend"],
         }
+        body.update({k: v for k, v in state["tuning"].items() if v is not None})
+        return body
 
     @app.post("/asr")
     async def transcribe(request: Request):
@@ -115,16 +143,67 @@ def create_app(engine=None, token: Optional[str] = None, model: str = "", device
 app = create_app()
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str) -> Optional[int]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenAmika remote STT service (SenseVoiceSmall)")
     parser.add_argument("--host", default=os.getenv("AMIKA_STT_HOST", "127.0.0.1"),
                         help="bind address or comma-separated list; :: is a dual-stack wildcard")
     parser.add_argument("--port", type=int, default=int(os.getenv("AMIKA_STT_PORT", str(DEFAULT_PORT))))
     parser.add_argument("--model", default=os.getenv("AMIKA_STT_MODEL", str(Path(__file__).resolve().parent / "models")))
-    parser.add_argument("--device", default=os.getenv("AMIKA_STT_DEVICE", DEFAULT_DEVICE))
+    parser.add_argument("--device", default=os.getenv("AMIKA_STT_DEVICE", DEFAULT_DEVICE),
+                        help="torch device (auto, cuda:0, cpu); auto picks CUDA when available, else CPU")
+    parser.add_argument("--backend", choices=BACKENDS, default=os.getenv("STT_BACKEND", "torch"),
+                        help="torch (PyTorch SenseVoice, CUDA/CPU) or ggml (SenseVoice.cpp Vulkan/CPU)")
+    parser.add_argument("--precision", choices=("fp32", "fp16"), default=os.getenv("STT_PRECISION", "fp32"),
+                        help="torch backend model precision (fp16 only on CUDA; ignored by ggml)")
+    parser.add_argument("--threads", type=int, default=_env_int("STT_THREADS"),
+                        help="worker threads (torch: torch.set_num_threads; ggml: -t); default automatic")
+    parser.add_argument("--ggml-bin", default=os.getenv("STT_GGML_BIN", str(default_worker_path(ROOT))),
+                        help="sense-voice-worker binary (built by scripts/setup_stt_ggml.py)")
+    parser.add_argument("--ggml-model", default=os.getenv("STT_GGML_MODEL", str(default_model_path(ROOT))),
+                        help="SenseVoice GGUF model for the ggml backend")
+    parser.add_argument("--ggml-gpu", action=argparse.BooleanOptionalAction,
+                        default=_env_flag("STT_GGML_GPU", True),
+                        help="use the Vulkan GPU in the ggml backend (default: on; --no-ggml-gpu forces CPU)")
+    parser.add_argument("--ggml-flash-attn", action=argparse.BooleanOptionalAction,
+                        default=_env_flag("STT_GGML_FLASH_ATTN", False),
+                        help="enable ggml flash attention in the ggml backend (default: off)")
     args = parser.parse_args(argv)
     global app
-    app = create_app(model=args.model, device=args.device)
+    tuning: dict = {"threads": args.threads}
+    ggml_command: list = []
+    ggml_device = "vulkan"
+    if args.backend == "ggml":
+        ggml_command = [args.ggml_bin, "--model", args.ggml_model]
+        if args.threads:
+            ggml_command += ["--threads", str(args.threads)]
+        if not args.ggml_gpu:
+            ggml_command.append("--no-gpu")
+            ggml_device = "cpu"
+        if args.ggml_flash_attn:
+            ggml_command.append("--flash-attn")
+        tuning.update({"gpu": bool(args.ggml_gpu), "flash_attn": bool(args.ggml_flash_attn)})
+    else:
+        tuning.update({"precision": args.precision})
+    model = args.ggml_model if args.backend == "ggml" else args.model
+    app = create_app(model=model, device=args.device, backend=args.backend, tuning=tuning,
+                     ggml_command=ggml_command, ggml_device=ggml_device)
     import uvicorn
 
     hosts = parse_bind_hosts(args.host) or ("127.0.0.1",)

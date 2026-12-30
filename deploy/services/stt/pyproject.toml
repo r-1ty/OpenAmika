@@ -1,30 +1,77 @@
 # Remote SenseVoice STT API environment (GPU host only).
-#   uv sync --project deploy/services/stt --frozen
-# Model weights are fetched separately with scripts/download_sensevoice.py.
+# Sync ONE accelerator extra:
+#   uv sync --project deploy/services/stt --frozen --extra cu128   # NVIDIA Turing/RTX 20xx+ (default)
+#   uv sync --project deploy/services/stt --frozen --extra cu126   # NVIDIA Maxwell/Pascal/Volta (GTX 9xx/10xx)
+#   uv sync --project deploy/services/stt --frozen --extra cpu     # PyTorch CPU
+#   uv sync --project deploy/services/stt --frozen --extra ggml    # no torch: SenseVoice.cpp ggml/Vulkan or CPU
+# Model weights are fetched separately (scripts/download_sensevoice.py for torch, scripts/setup_stt_ggml.py for ggml).
 [project]
 name = "openamika-stt"
 version = "0.0.0"
 description = "OpenAmika utterance-level SenseVoice STT API"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "torch==2.10.0",
-    "torchaudio==2.10.0",
-    "numpy",
+    "numpy<2.6",
     "soundfile",
-    "funasr>=1.1.3,<2",
-    "modelscope<2",
     "fastapi>=0.111.1",
     "uvicorn[standard]",
 ]
 
+[project.optional-dependencies]
+cu128 = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "funasr>=1.1.3,<2",
+    "modelscope<2",
+]
+cu126 = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "funasr>=1.1.3,<2",
+    "modelscope<2",
+]
+cpu = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "funasr>=1.1.3,<2",
+    "modelscope<2",
+]
+ggml = []
+
 [tool.uv]
 package = false
+conflicts = [
+    [{ extra = "cu128" }, { extra = "cu126" }],
+    [{ extra = "cu128" }, { extra = "cpu" }],
+    [{ extra = "cu128" }, { extra = "ggml" }],
+    [{ extra = "cu126" }, { extra = "cpu" }],
+    [{ extra = "cu126" }, { extra = "ggml" }],
+    [{ extra = "cpu" }, { extra = "ggml" }],
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-torchaudio = { index = "pytorch-cu128" }
+torch = [
+    { index = "pytorch-cu128", extra = "cu128" },
+    { index = "pytorch-cu126", extra = "cu126" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+torchaudio = [
+    { index = "pytorch-cu128", extra = "cu128" },
+    { index = "pytorch-cu126", extra = "cu126" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
