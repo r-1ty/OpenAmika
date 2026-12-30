@@ -151,34 +151,37 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
 
 - **GTX 10 (Pascal)**: PyTorch cu126 wheels still include sm_60/61 kernels, so both services stay on the same
   GPT-SoVITS/SenseVoice code and Amika's fine-tuned voice, with GPU acceleration. CUDA 12.6 is the last CUDA line with
-  Pascal kernels, so these pins are terminal; stay on the R580 driver branch (R560 already works with cu126). Use
-  `TTS_HALF=0` (Pascal fp16 is slow). On 8 GB cards the `tts-cuda126-8g` profile keeps the prompt encoders on the GPU
-  and uses batch 4; the fused CUDA FP32 fast path stores the AR decoder's transformer linears as INT8 (about 1.36 GB allocated
-  in the lab with prompt encoders on CPU, vs 1.70 GB before it). `tts-cuda126` (under 8 GB) puts BERT/HuBERT on the
-  CPU and uses batch 1 so the service fits a 3 GB card; first use of a new emotion and Chinese/Japanese target text
-  are slower there (see the measured notes below). Do not use cu128 on Pascal: those wheels start at sm_70.
+  Pascal kernels, so these pins are terminal; stay on the R580 driver branch (R560 already works with cu126). The
+  `pascal-fp32` runtime profile uses FP32, math SDPA and the fused CUDA fast path (Pascal fp16 is slow). On 8 GB
+  cards the `tts-cuda126-8g` profile keeps the prompt encoders on the GPU and uses batch 4; the fused path stores the
+  AR decoder's transformer linears as INT8 (about 1.36 GB allocated in the lab with prompt encoders on CPU, vs
+  1.70 GB before it). `tts-cuda126` (under 8 GB) puts BERT/HuBERT on the CPU and uses batch 1 so the service fits a
+  3 GB card; first use of a new emotion and Chinese/Japanese target text are slower there (see the measured notes
+  below). Do not use cu128 on Pascal: those wheels start at sm_70.
 - **Polaris gfx803** (and other Vulkan-only cards): use `stt-vulkan` with the torch-free `ggml` STT extra
   (`scripts/setup_stt_ggml.py`). TTS has no usable Vulkan GPT-SoVITS runtime for the current v2ProPlus voice, so
-  `tts-cpu` runs the existing engine with the exact voice on CPU: `TTS_HALF=0`, `TTS_BATCH_SIZE=1`, and
-  `TTS_THREADS` set to physical cores (e.g. 4 on a 4-core/8-thread CPU). Expect slower-than-real-time output on weak
-  CPUs.
-- **Tuning env vars** (read by the services; CLI flags still override):
-  - STT: `STT_BACKEND=torch|ggml`, `STT_DEVICE=auto|cuda:0|cpu` (auto picks CUDA else CPU), `STT_PRECISION=fp32|fp16`
-    (torch CUDA compute; fp16 is slow on Pascal and should stay `fp32`), `STT_WEIGHT_QUANT=off|half|int8` (torch
-    only: store Linear weights compressed, keep FP32 compute; `int8` greatly cuts VRAM with equal/better speed;
-    requires `STT_PRECISION=fp32`), `STT_THREADS`, `STT_GGML_BIN`, `STT_GGML_MODEL`, `STT_GGML_GPU=1|0`,
-    `STT_GGML_FLASH_ATTN=1|0`. `/health` reports backend, device, precision/weight quant/threads and ggml flags.
-    `STT_GGML_FLASH_ATTN` is off by default (on a Polaris RX 570 it gave a small accuracy regression in testing);
-    on a multi-GPU host force the ggml Vulkan card with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`
-    (or `VK_DRIVER_FILES=...`; use `nvidia_icd.json` for the NVIDIA card), since ggml picks the first Vulkan device.
-  - TTS: `TTS_DEVICE=auto|cuda:0|cpu`, `TTS_HALF=1|0`, `TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH=1|0`,
-    `TTS_WEIGHT_QUANT=off|half|int8` (legacy `t2s_model` and SoVITS Linear/Conv weights stored compressed, FP32
-    compute; requires `TTS_HALF=0`; mainly a VRAM tradeoff, not a speedup), `TTS_WEIGHT_QUANT_SCOPE=all|gpt|sovits`,
-    `TTS_SDPA=auto|math|default` (auto picks math attention on pre-Turing CUDA), `TTS_FULL_STEP_GRAPH=1|0`
-    (forward+step CUDA graphs per batch size), `TTS_CUDA_FP32_FAST_PATH=1|0` (fused CUDA FP32 AR decoder fast path,
-    Triton kernels), `TTS_PROMPT_CPU=1|0` (keep BERT/HuBERT on CPU), `TTS_THREADS`, `TTS_REF_MAX_S`. `/api/health`
-    reports the effective values, quantized layer counts, `prompt_cpu`, `sdpa`, `full_step_graph` and
-    `cuda_fp32_fast_path`.
+  `tts-cpu` runs the engine with the `cpu` runtime profile on CPU: `TTS_BATCH_SIZE=1` and `TTS_THREADS` set to
+  physical cores (e.g. 4 on a 4-core/8-thread CPU). Expect slower-than-real-time output on weak CPUs.
+- **Profiles and tuning env vars** (tuning resolution is CLI > env > engine profile):
+  - Deployment profiles in `scripts/gpu_profiles/` choose the wheel extra, a runtime profile
+    (`STT_PROFILE` / `TTS_PROFILE`) and only VRAM/device overrides. `apply` removes stale managed tuning keys when
+    switching profiles.
+  - STT runtime profiles (`speech/stt_profiles.py`): `torch-fp32` (default), `cuda-fp32`, `pascal-fp32` (int8-stored
+    weights, FP32 compute), `vulkan`, `cpu`. Explicit overrides: `STT_BACKEND=torch|ggml`,
+    `STT_DEVICE=auto|cuda:0|cpu`, `STT_PRECISION=fp32|fp16` (fp16 is slow on Pascal), `STT_WEIGHT_QUANT=off|half|int8`
+    (torch only, keeps FP32 compute, requires `STT_PRECISION=fp32`), `STT_THREADS`, `STT_GGML_BIN`, `STT_GGML_MODEL`,
+    `STT_GGML_GPU=1|0`, `STT_GGML_FLASH_ATTN=1|0`. `/health` reports backend, device, precision/weight quant/threads
+    and ggml flags. `STT_GGML_FLASH_ATTN` is off by default (on a Polaris RX 570 it gave a small accuracy regression
+    in testing); on a multi-GPU host force the ggml Vulkan card with
+    `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` (or `VK_DRIVER_FILES=...`; use `nvidia_icd.json` for
+    the NVIDIA card), since ggml picks the first Vulkan device.
+  - TTS runtime profiles (`vendor/tts-engine/profiles.py`): `auto` (select by CUDA compute capability), `pascal-fp32`,
+    `volta-fp32`, `turing-fp16`, `cpu`. Explicit overrides: `TTS_DEVICE=auto|cuda:0|cpu`, `TTS_HALF=1|0`,
+    `TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH=1|0`, `TTS_WEIGHT_QUANT=off|half|int8` (legacy `t2s_model` and SoVITS weights,
+    FP32 compute, requires `TTS_HALF=0`), `TTS_WEIGHT_QUANT_SCOPE=all|gpt|sovits`, `TTS_SDPA=auto|math|default`,
+    `TTS_FULL_STEP_GRAPH=1|0`, `TTS_CUDA_FP32_FAST_PATH=1|0`, `TTS_PROMPT_CPU=1|0`, `TTS_THREADS`, `TTS_REF_MAX_S`.
+    `/api/health` reports `profile`, effective values, quantized layer counts, `prompt_cpu`, `sdpa`,
+    `full_step_graph`, `cuda_fp32_fast_path` and `kernel_tuning`.
 - **Measured STT notes** (GTX 1080 + RX 570, same 5.55 s sample, warmed median of 3): PyTorch cu126 fp32 on the
   GTX 1080 took 0.081 s (RTF 0.015; peak reserved 1224 MiB) without `inference_mode`; with `inference_mode` it is
   0.062 s (RTF 0.011; 1008 MiB). With `STT_WEIGHT_QUANT=int8` (FP32 compute, int8-stored Linear weights, quantized
@@ -220,9 +223,13 @@ The embedder has matching `cu128` and `cu126` uv extras but no `gpu_profile.py` 
   faster. All long-clip outputs had no dropout-guard retries or warnings and transcribed correctly under the live
   STT service. `weight_quant.py` still materializes VITS weight-norm hooks before compression, with a regression
   test, because copying the stale `.weight` collapses output to near silence.
-- `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env and sync command;
-  `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching paths/token;
-  `detect` inspects `nvidia-smi`/`vulkaninfo` and recommends profiles (override with `--compute-cap 6.1`).
+- `python scripts/gpu_profile.py list` shows all profiles; `show <name>` prints their env/engine profile and sync
+  command; `apply <stt> <tts> [--env-file ...]` merges the profiles into `deploy/gpu/.env` without touching
+  paths/token and clears stale tuning keys for the selected services; `detect` inspects `nvidia-smi`/`vulkaninfo`
+  and recommends profiles (override with `--compute-cap 6.1`).
+- Adding a card generation: add its kernel launch settings in `vendor/tts-engine/accel/tuning.py`, its runtime
+  profile in `vendor/tts-engine/profiles.py` (or `speech/stt_profiles.py`), and its deployment profile/target in
+  `scripts/gpu_profiles/`; tests validate that the registry references real engine profiles and wheel extras.
 - When switching extras in an existing `.venv`, stop the service first: `uv sync` replaces the installed torch build
   in place. STT/TTS can also live on separate GPU hosts (different extras per host).
 - The single-host `scripts/setup_tts.py` keeps its existing CUDA/CPU/MPS behaviour (no cu126 option there).

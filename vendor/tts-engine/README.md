@@ -4,8 +4,8 @@ Amika speaks through `main.py`, the **OpenAmika voice server, a MekaHime build o
 derived from the OpenSakura voice server ([zeekk0/OpenSakura](https://github.com/zeekk0/OpenSakura), MIT). It is
 a small MIT-licensed server on top of an unmodified upstream [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)
 checkout. Everything else in this folder is assembled from public sources by `scripts/setup_tts.py`, and Amika's
-voice comes from a Hugging Face repository. Only `main.py`, `requirements-tts.txt`, this README, `LICENSE` and
-`THIRD_PARTY_NOTICES.md` are in git.
+voice comes from a Hugging Face repository. Only `main.py`, `profiles.py`, `weight_quant.py`, `accel/`,
+`requirements-tts.txt`, this README, `LICENSE` and `THIRD_PARTY_NOTICES.md` are in git.
 
 ## Install
 
@@ -79,6 +79,9 @@ What it builds:
 ```
 vendor/tts-engine/
   main.py                    the server (this repository, MIT)
+  profiles.py                runtime tuning profiles (pascal-fp32, volta-fp32, turing-fp16, cpu)
+  weight_quant.py            legacy core-weight compression used by --weight-quant
+  accel/                     generic CUDA-graph extensions, Triton FP32 backend and per-card kernel tuning
   requirements-tts.txt       its Python packages (inference subset of upstream's list, see below)
   .venv/                     Python venv: torch + torchaudio 2.9.1 (+cu128 / +cpu) and requirements-tts.txt
   GPT-SoVITS/                RVC-Boss/GPT-SoVITS @ b4570b876f5c (2026-10-19), MIT, unmodified
@@ -130,11 +133,12 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 |---|---|---|
 | `--port` / `--host` | `8002` / `127.0.0.1` | bind address. On this computer only (a loopback address) it answers only requests that name it `localhost`, `127.0.0.1`, `[::1]` or that address: a web page whose own name leads to the PC gets 400. `0.0.0.0`, `::` or this PC's network address opens it to other machines, which may use any name: `/`, `/ping`, `/api/characters` and `/api/health` (its device, GPU, settings, request counts, last error and ffmpeg path) then answer any request that reaches the port without an `Origin` header, and a request with one (a browser's WebSocket handshake or POST) gets 403 unless `--cors`. A host name as `--host` keeps the name check, so give other machines an address |
 | `--device` | `auto` | `cuda` (or `cuda:N`) when available, then Apple `mps`, then `cpu` |
-| `--half` / `--no-half` | fp16 on CUDA | |
+| `--profile` | `auto` | runtime tuning profile: `auto` (select by CUDA compute capability/device) or `pascal-fp32`, `volta-fp32`, `turing-fp16`, `cpu` (also `TTS_PROFILE`; CLI flags and env overrides win) |
+| `--half` / `--no-half` | from profile | fp16 inference; profile sets fp32 on Pascal/Volta/CPU and fp16 on `turing-fp16` (also `TTS_HALF`) |
 | `--character` | first folder in `Speakers/` | speaker loaded at start; requests for another speaker switch to it |
 | `--ref-max-s` | `15` | longest reference clip used whole, with its transcript (upstream's own limit is 10 s; see below) |
 | `--text-split` | `sentence` | `sentence`: every sentence of a run is its own GPT fragment (see [How it uses upstream](#how-it-uses-upstream)); or one of upstream's split methods for the whole run: `cut0` none, `cut1` every 4 phrases, `cut5` every punctuation mark |
-| `--batch-size` | `4` | sentences the GPT stage decodes together (CUDA graphs are captured for 1, 2 and 4, including the combined forward+step graph; each slot holds ~50 MB of VRAM) |
+| `--batch-size` | profile (`4`; `1` on `cpu`) | sentences the GPT stage decodes together (CUDA graphs are captured for the runner's batch buckets, including combined forward+step graphs; each slot holds ~50 MB of VRAM) |
 | `--top-k` `--top-p` `--temperature` `--repetition-penalty` `--speed` `--seed` | `15` `1.0` `1.0` `1.35` `1.0` `-1` | sampling (a request may also send `top_k`, `top_p`, `temperature`, `speed`, `seed`; ranges under [Contract](#contract-any-server-that-speaks-this-works)) |
 | `--fragment-interval` | `0.25` | pause between sentences (fragments), seconds |
 | `--trim-silence` / `--no-trim-silence` | on | cut the silence before and after the speech to 0.12 s (see below) |
@@ -143,20 +147,29 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--no-cuda-graph` | off | disable upstream's CUDA-graph acceleration of the GPT stage (also `TTS_CUDA_GRAPH=0`) |
 | `--weight-quant` | `off` | core GPT/SoVITS weight storage `off`, `half` or `int8`, keeping FP32 compute (needs `--no-half`; also `TTS_WEIGHT_QUANT`) |
 | `--weight-quant-scope` | `all` | which core models to compress: `all`, `gpt` or `sovits` (also `TTS_WEIGHT_QUANT_SCOPE`) |
-| `--sdpa` | `auto` | attention backend: `auto` selects `math` on pre-Turing CUDA (Pascal/Volta), where PyTorch's default CUTLASS sm50 fallback is slow, and `default` on Turing+; `math` or `default` force one (also `TTS_SDPA`) |
-| `--full-step-graph` / `--no-full-step-graph` | on | capture the transformer forward, prediction, sampling, audio embedding and state update together in one CUDA graph per runner batch bucket (`1`, `2`, `4`, ...), for single-sentence and multi-sentence batches; the first bound token and slots still in prefill use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
-| `--cuda-fp32-fast-path` / `--no-cuda-fp32-fast-path` | on | on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer linears with FP32 head/BERT, 2-4 row weight-sharing decode, fused batched attention, residual+LayerNorm/ReLU, combined token graphs, cuBLAS prefill; Triton kernels); falls back automatically when Triton is unavailable or the model is fp16 (also `TTS_CUDA_FP32_FAST_PATH=0` disables it) |
-| `--prompt-cpu` / `--no-prompt-cpu` | off | load on CPU and keep BERT/HuBERT on CPU, moving GPT/SoVITS/SV to the GPU: saves about 1.5 GB of VRAM but makes first use of an emotion and Chinese/Japanese target text slower (also `TTS_PROMPT_CPU=1`) |
+| `--sdpa` | from profile (`math` on Pascal/Volta, `default` on Turing+/CPU) | attention backend: `auto` selects `math` on pre-Turing CUDA where PyTorch's default CUTLASS sm50 fallback is slow, else `default`; `math` or `default` force one (also `TTS_SDPA`) |
+| `--full-step-graph` / `--no-full-step-graph` | on for CUDA profiles | capture the transformer forward, prediction, sampling, audio embedding and state update together in one CUDA graph per runner batch bucket (`1`, `2`, `4`, ...), for single-sentence and multi-sentence batches; the first bound token and slots still in prefill use upstream's path (also `TTS_FULL_STEP_GRAPH=0` disables it) |
+| `--cuda-fp32-fast-path` / `--no-cuda-fp32-fast-path` | on for Pascal/Volta profiles | on FP32 CUDA, use the fused CUDA fast path for the AR decoder (INT8 weight-only transformer linears with FP32 head/BERT, 2-4 row weight-sharing decode, fused batched attention, residual+LayerNorm/ReLU, combined token graphs, cuBLAS prefill; Triton kernels); falls back automatically when Triton is unavailable or the model is fp16 (also `TTS_CUDA_FP32_FAST_PATH=0` disables it) |
+| `--prompt-cpu` / `--no-prompt-cpu` | off in profiles | load on CPU and keep BERT/HuBERT on CPU, moving GPT/SoVITS/SV to the GPU: saves about 1.5 GB of VRAM but makes first use of an emotion and Chinese/Japanese target text slower (also `TTS_PROMPT_CPU=1`) |
 | `--threads` | torch default | CPU threads (`torch.set_num_threads`; also `TTS_THREADS`) |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
 | `--verbose` | off | show upstream's console output |
 | `--cors` | off | let browser pages on other origins connect (local testing; socket.io-client needs `transports: ["websocket"]`, see below) |
 
-For deployment, these flags also have environment defaults: `TTS_DEVICE`, `TTS_HALF` (1/0), `TTS_BATCH_SIZE`,
-`TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_WEIGHT_QUANT`,
-`TTS_WEIGHT_QUANT_SCOPE`, `TTS_SDPA`, `TTS_FULL_STEP_GRAPH`, `TTS_CUDA_FP32_FAST_PATH`, `TTS_PROMPT_CPU`,
-`TTS_THREADS`, `TTS_REF_MAX_S`, `TTS_PORT` and `TTS_HOST`. Command-line
-flags override the environment; the effective tuning values are reported by `/api/health`.
+For deployment, these flags also have environment defaults: `TTS_PROFILE`, `TTS_DEVICE`, `TTS_HALF` (1/0),
+`TTS_BATCH_SIZE`, `TTS_CUDA_GRAPH` (0 disables CUDA graphs), `TTS_WEIGHT_QUANT`, `TTS_WEIGHT_QUANT_SCOPE`,
+`TTS_SDPA`, `TTS_FULL_STEP_GRAPH`, `TTS_CUDA_FP32_FAST_PATH`, `TTS_PROMPT_CPU`, `TTS_THREADS`, `TTS_REF_MAX_S`,
+`TTS_PORT` and `TTS_HOST`. Tuning resolution order is **CLI > environment > selected profile > built-in fallback**:
+a deployment profile only chooses `TTS_PROFILE` and the VRAM/device overrides, while `profiles.py` owns the
+card-generation defaults. `/api/health` reports the resolved `profile`, effective tuning values, backend note and
+`kernel_tuning`.
+
+`profiles.py` contains the runtime profiles (`pascal-fp32`, `volta-fp32`, `turing-fp16`, `cpu`) and selects
+`auto` from the CUDA compute capability. Card-specific launch geometry is separate in `accel/tuning.py` (currently
+the measured `pascal` settings and a `generic` fallback). `accel/graphs.py` holds the generic EOS-floor/full-step
+graph hooks; `accel/triton_fp32.py` holds the Triton FP32 backend. Adding a future card generation normally means
+adding one `TTSProfile` and one `KernelTuning` entry (plus a backend module only if the algorithm itself differs),
+not editing `main.py`.
 
 `--weight-quant` keeps FP32 compute and compresses the stored legacy `t2s_model` and SoVITS weights (quantized on
 the CPU before the model moves to the GPU). It mainly saves VRAM; after the math SDPA and full-step graphs, it did

@@ -86,7 +86,19 @@ from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ENGINE = ROOT / "vendor" / "tts-engine"
-ENGINE_FILES = ("main.py", "requirements-tts.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
+ENGINE_FILES = (
+    "main.py",
+    "profiles.py",
+    "weight_quant.py",
+    "accel/__init__.py",
+    "accel/tuning.py",
+    "accel/graphs.py",
+    "accel/triton_fp32.py",
+    "requirements-tts.txt",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+)
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -1791,8 +1803,10 @@ def sync_engine_files(engine: Path) -> None:
     engine.mkdir(parents=True, exist_ok=True)
     for name in ENGINE_FILES:
         src = SOURCE_ENGINE / name
-        if src.is_file() and (not (engine / name).is_file() or (engine / name).read_bytes() != src.read_bytes()):
-            shutil.copy2(src, engine / name)
+        dst = engine / name
+        if src.is_file() and (not dst.is_file() or dst.read_bytes() != src.read_bytes()):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
             log(f"copied {name} -> {engine}")
 
 

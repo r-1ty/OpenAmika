@@ -23,7 +23,11 @@ cuBLAS; attention falls back for unsupported layouts).
 from __future__ import annotations
 
 import logging
+import sys
+from pathlib import Path
 from typing import Any, Optional
+
+from accel.tuning import DEFAULT_TUNING, KernelTuning, LinearTuning
 
 import torch
 import torch.nn as nn
@@ -188,24 +192,19 @@ if triton is not None:
         tl.store(out_ptr + base + offs, centered * inv * weight + bias, mask=mask)
 
 
-# Best block config found on a GTX 1080 (sm_61) over the full 24-layer decoder weight set (> L2, real VRAM stream).
-def _linear_config(n: int, k: int) -> tuple[int, int, int]:
-    return 8, 512, 4
-
-
 
 class TritonInt8Linear(nn.Module):
     """An ``nn.Linear`` replacement storing per-row symmetric INT8 weights and dequantizing in the GEMV kernel."""
 
     def __init__(self, weight_q: torch.Tensor, scale: torch.Tensor, bias: Optional[torch.Tensor],
-                 block_n: int, block_k: int, num_warps: int) -> None:
+                 tuning: LinearTuning) -> None:
         super().__init__()
         self.register_buffer("weight_q", weight_q.contiguous())
         self.register_buffer("scale", scale.reshape(-1).contiguous())
         self.register_buffer("bias", bias.contiguous() if bias is not None else None)
-        self.block_n = int(block_n)
-        self.block_k = int(block_k)
-        self.num_warps = int(num_warps)
+        self.block_n = int(tuning.block_n)
+        self.block_k = int(tuning.block_k)
+        self.num_warps = int(tuning.num_warps)
         self.in_features = int(weight_q.shape[1])
         self.out_features = int(weight_q.shape[0])
         self.output_relu = False
@@ -254,7 +253,7 @@ class TritonInt8Linear(nn.Module):
         return out.view(*orig[:-1], n)
 
 
-def _quantize_linear(child: nn.Linear) -> Optional[TritonInt8Linear]:
+def _quantize_linear(child: nn.Linear, tuning: LinearTuning) -> Optional[TritonInt8Linear]:
     weight = child.weight
     if weight.dim() != 2 or weight.device.type != "cuda" or weight.dtype != torch.float32:
         return None
@@ -263,12 +262,10 @@ def _quantize_linear(child: nn.Linear) -> Optional[TritonInt8Linear]:
         scale = fp.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127.0
         q = torch.round(fp / scale).clamp(-127, 127).to(torch.int8)
         bias = child.bias.detach().clone() if child.bias is not None else None
-    n, k = int(weight.shape[0]), int(weight.shape[1])
-    block_n, block_k, num_warps = _linear_config(n, k)
-    return TritonInt8Linear(q, scale, bias, block_n, block_k, num_warps)
+    return TritonInt8Linear(q, scale, bias, tuning)
 
 
-def replace_linear_modules(model: nn.Module) -> int:
+def replace_linear_modules(model: nn.Module, tuning: LinearTuning) -> int:
     """Replace eligible ``nn.Linear`` layers with ``TritonInt8Linear``; returns how many changed.
 
     Keep the small output head and BERT projection in FP32: the head directly shapes the sampling distribution, and
@@ -284,7 +281,7 @@ def replace_linear_modules(model: nn.Module) -> int:
             if isinstance(child, nn.Linear):
                 if name in keep_fp32:
                     continue
-                converted = _quantize_linear(child)
+                converted = _quantize_linear(child, tuning)
                 if converted is not None:
                     setattr(parent, name, converted)
                     replaced += 1
@@ -298,6 +295,7 @@ def replace_linear_modules(model: nn.Module) -> int:
 def _fast_attention_call(self: Any, x: torch.Tensor, input_pos: torch.Tensor, kv_cache: Any,
                          attn_mask: torch.Tensor) -> torch.Tensor:
     original = getattr(type(self), "_openamika_original_call")
+    tuning = getattr(self, "_openamika_tuning", DEFAULT_TUNING)
     k_cache, v_cache = kv_cache
     if (x.is_cuda and x.dtype == torch.float32 and x.dim() == 3 and x.shape[1] == 1
             and x.shape[0] >= 1 and x.shape[0] <= 8
@@ -310,7 +308,8 @@ def _fast_attention_call(self: Any, x: torch.Tensor, input_pos: torch.Tensor, kv
         _fused_attn_decode_kernel[(int(self.n_head), bsz)](
             qkv, k_cache, v_cache, input_pos, out,
             int(self.head_dim), int(k_cache.shape[2]), int(self.hidden_dim), float(self.head_dim ** -0.5),
-            int(self.n_head), BLOCK_T=256, BLOCK_D=block_d, num_warps=8,
+            int(self.n_head), BLOCK_T=tuning.attention.block_t, BLOCK_D=block_d,
+            num_warps=tuning.attention.num_warps,
         )
         return self.out_proj(out)
     return original(self, x, input_pos, kv_cache, attn_mask)
@@ -378,19 +377,22 @@ def _patch_add_layernorm() -> bool:
         if (x.is_cuda and x.dtype == torch.float32 and x.shape[1] == 1
                 and x.shape[0] >= 1 and x.shape[0] <= 8):
             rows = int(x.shape[0])
+            tuning = getattr(self, "_openamika_tuning", DEFAULT_TUNING)
             attn = self.attention(x, input_pos, kv_cache, *args, **kwds)
             h = torch.empty_like(x)
             _fused_add_layernorm_kernel[(rows,)](
                 x, attn, self.attention_norm.weight, self.attention_norm.bias, h,
                 int(self.hidden_dim), float(self.attention_norm.eps),
-                BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())), num_warps=4,
+                BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())),
+                num_warps=tuning.norm.num_warps,
             )
             ffn = self.feed_forward(h)
             out = torch.empty_like(h)
             _fused_add_layernorm_kernel[(rows,)](
                 h, ffn, self.ffn_norm.weight, self.ffn_norm.bias, out,
                 int(self.hidden_dim), float(self.ffn_norm.eps),
-                BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())), num_warps=4,
+                BLOCK=max(64, 1 << max(0, int(self.hidden_dim - 1).bit_length())),
+                num_warps=tuning.norm.num_warps,
             )
             return out
         return original_call(self, x, input_pos, kv_cache, *args, **kwds)
@@ -400,16 +402,20 @@ def _patch_add_layernorm() -> bool:
     return True
 
 
-def prepare_decoder(decoder: nn.Module, fused_norm: bool = True) -> str:
+def prepare_decoder(decoder: nn.Module, tuning: KernelTuning,
+                     fused_norm: bool = True) -> str:
     """Prepare a freshly created AR decoder before its CUDA graphs are captured."""
-    replaced = replace_linear_modules(decoder)
+    replaced = replace_linear_modules(decoder, tuning.linear)
     mark_relu_linears(decoder)
     patched_attn = patch_attention(decoder)
     patched_norm = _patch_add_layernorm() if fused_norm else False
     patched_relu = patch_feed_forward()
+    for layer in getattr(getattr(decoder, "h", None), "layers", []):
+        setattr(layer, "_openamika_tuning", tuning)
+        setattr(layer.attention, "_openamika_tuning", tuning)
     if not (patched_attn or replaced):
         return "not applicable"
-    parts = [f"{replaced} int8 linears"]
+    parts = [f"{replaced} int8 linears", f"tuning={tuning.name}"]
     if patched_attn:
         parts.append("fused attention")
     if patched_norm:
@@ -421,17 +427,41 @@ def prepare_decoder(decoder: nn.Module, fused_norm: bool = True) -> str:
     return note
 
 
-def install_model_hook(previous_init: Any, runner_cls: Any, fused_norm: bool = True) -> Any:
+def install_model_hook(previous_init: Any, runner_cls: Any, tuning: KernelTuning,
+                       fused_norm: bool = True) -> Any:
     """Return a ModelRunner.__init__ wrapper that prepares the decoder before upstream captures its graphs."""
 
     def patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
         decoder = args[0] if args else kwargs.get("decoder")
         if decoder is not None:
             try:
-                runner_cls._openamika_prepared_note = prepare_decoder(decoder, fused_norm)
+                runner_cls._openamika_prepared_note = prepare_decoder(decoder, tuning, fused_norm)
             except Exception as exc:  # noqa: BLE001
                 runner_cls._openamika_prepared_note = f"failed ({type(exc).__name__}: {exc})"
                 LOG.warning("CUDA FP32 fast path failed; using upstream modules: %s", exc)
         previous_init(self, *args, **kwargs)
 
     return patched_init
+
+
+def install_fast_path(fused_norm: bool = True, tuning: Optional[KernelTuning] = None) -> str:
+    """Hook the AR ModelRunner so its separate decoder gets this fast path before CUDA-graph capture."""
+    try:
+        if str(Path(__file__).resolve().parent.parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        if not available():
+            err = _TRITON_IMPORT_ERROR
+            return f"not available ({type(err).__name__}: {err})" if err else "not available"
+        from GPT_SoVITS.Accel.PyTorch.AR import runner as ar_runner
+        if getattr(ar_runner.ModelRunner, "_openamika_triton", False):
+            return getattr(ar_runner.ModelRunner, "_openamika_prepared_note", "installed")
+        tuning = tuning or DEFAULT_TUNING
+        previous_init = ar_runner.ModelRunner.__init__
+        ar_runner.ModelRunner.__init__ = install_model_hook(
+            previous_init, ar_runner.ModelRunner, tuning, fused_norm=fused_norm)
+        ar_runner.ModelRunner._openamika_triton = True
+        ar_runner.ModelRunner._openamika_prepared_note = None
+        return "installed"
+    except Exception as e:  # noqa: BLE001
+        LOG.warning("CUDA FP32 fast path is unavailable (%s: %s); using upstream modules", type(e).__name__, e)
+        return f"not installed ({type(e).__name__})"
